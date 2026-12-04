@@ -61,7 +61,12 @@ def amina_charger(hass, config_entry, device_entry):
 
 
 def test_correct_gettable_prop_initialization(amina_charger):
-    assert amina_charger._gettable_properties == {"charge_limit", "single_phase"}
+    assert amina_charger._gettable_properties == {
+        "charge_limit",
+        "hardware_current_limit",
+        "single_phase",
+        "state",
+    }
 
 
 def test_is_charger_device_true():
@@ -104,21 +109,85 @@ def test_get_current_limit_three_phase_on(amina_charger):
 
 
 def test_get_current_limit_single_phase_on(amina_charger):
-    """Test getting limit when charger is ON with single-phase."""
+    """
+    Single-phase mode reports the limit uniformly on all phases.
+
+    The charger has synced phase limits, so the allocator compares min() across
+    phases; zeroing L2/L3 would force that to 0.
+    """
     amina_charger._state_cache[AminaPropertyMap.ChargeLimit] = 10
     amina_charger._state_cache[AminaPropertyMap.SinglePhase] = True
     amina_charger._state_cache[AminaPropertyMap.State] = "ON"
     result = amina_charger.get_current_limit()
-    assert result == {Phase.L1: 10, Phase.L2: 0, Phase.L3: 0}
+    assert result == {Phase.L1: 10, Phase.L2: 10, Phase.L3: 10}
 
 
-def test_get_current_limit_off_returns_zero_when_not_commanded(amina_charger):
-    """Test that OFF state returns 0 when we haven't commanded anything."""
+def test_get_current_limit_single_phase_matches_commanded(amina_charger):
+    """In single-phase mode a commanded limit is recognised (no false override)."""
+    amina_charger._last_commanded_limit = {Phase.L1: 10, Phase.L2: 10, Phase.L3: 10}
+    amina_charger._state_cache[AminaPropertyMap.ChargeLimit] = 10
+    amina_charger._state_cache[AminaPropertyMap.SinglePhase] = True
+    amina_charger._state_cache[AminaPropertyMap.State] = "ON"
+    result = amina_charger.get_current_limit()
+    assert result == {Phase.L1: 10, Phase.L2: 10, Phase.L3: 10}
+    assert min(result.values()) == 10
+
+
+def test_get_current_limit_single_phase_unknown(amina_charger):
+    """A missing single_phase value no longer blocks reading the limit."""
+    amina_charger._state_cache[AminaPropertyMap.ChargeLimit] = 16
+    amina_charger._state_cache[AminaPropertyMap.SinglePhase] = None
+    amina_charger._state_cache[AminaPropertyMap.State] = "ON"
+    result = amina_charger.get_current_limit()
+    assert result == {Phase.L1: 16, Phase.L2: 16, Phase.L3: 16}
+
+
+def test_get_current_limit_missing_returns_commanded(amina_charger):
+    """Without a known charge_limit, fall back to what we last commanded."""
+    amina_charger._last_commanded_limit = {Phase.L1: 8, Phase.L2: 8, Phase.L3: 8}
+    amina_charger._state_cache[AminaPropertyMap.ChargeLimit] = None
+    assert amina_charger.get_current_limit() == {Phase.L1: 8, Phase.L2: 8, Phase.L3: 8}
+
+
+def test_get_current_limit_missing(amina_charger):
+    """Without a known charge_limit and no command yet, return None."""
+    amina_charger._state_cache[AminaPropertyMap.ChargeLimit] = None
+    assert amina_charger.get_current_limit() is None
+
+
+def test_get_current_limit_ignores_off_state_when_not_commanded(amina_charger):
+    """OFF (switched by someone else) still reports the charge limit, not 0A."""
     amina_charger._state_cache[AminaPropertyMap.ChargeLimit] = 6
     amina_charger._state_cache[AminaPropertyMap.SinglePhase] = False
     amina_charger._state_cache[AminaPropertyMap.State] = "OFF"
     result = amina_charger.get_current_limit()
-    assert result == {Phase.L1: 0, Phase.L2: 0, Phase.L3: 0}
+    assert result == {Phase.L1: 6, Phase.L2: 6, Phase.L3: 6}
+
+
+@pytest.mark.parametrize("off_value", ["OFF", False])
+def test_get_current_limit_ignores_external_off(amina_charger, off_value):
+    """
+    An external OFF (e.g. a price scheduler) is not a change of the limit (#101).
+
+    Reporting 0A here made the allocator flag a manual override and cap the
+    session at the limit it saw when the charger came back ON.
+    """
+    amina_charger._last_commanded_limit = {Phase.L1: 10, Phase.L2: 10, Phase.L3: 10}
+    amina_charger._state_cache[AminaPropertyMap.ChargeLimit] = 10
+    amina_charger._state_cache[AminaPropertyMap.SinglePhase] = False
+    amina_charger._state_cache[AminaPropertyMap.State] = off_value
+    result = amina_charger.get_current_limit()
+    assert result == {Phase.L1: 10, Phase.L2: 10, Phase.L3: 10}
+
+
+def test_get_current_limit_paused_then_switched_on_externally(amina_charger):
+    """Switching ON during our own pause (limit untouched) is not an override."""
+    amina_charger._last_commanded_limit = {Phase.L1: 3, Phase.L2: 3, Phase.L3: 3}
+    amina_charger._state_cache[AminaPropertyMap.ChargeLimit] = AMINA_HW_MIN_CURRENT
+    amina_charger._state_cache[AminaPropertyMap.SinglePhase] = False
+    amina_charger._state_cache[AminaPropertyMap.State] = "ON"
+    result = amina_charger.get_current_limit()
+    assert result == {Phase.L1: 3, Phase.L2: 3, Phase.L3: 3}
 
 
 def test_get_current_limit_returns_commanded_when_off_expected(amina_charger):
@@ -137,11 +206,11 @@ def test_get_current_limit_returns_commanded_when_off_expected(amina_charger):
 
 
 def test_get_current_limit_detects_manual_override_when_on_unexpectedly(amina_charger):
-    """Test that manual override is detected when user turns ON after we commanded OFF."""
+    """Test that manual override is detected when user changes the limit during our pause."""
     # We commanded 3A (should be OFF)
     amina_charger._last_commanded_limit = {Phase.L1: 3, Phase.L2: 3, Phase.L3: 3}
 
-    # But hardware shows ON with 16A (user manually turned on)
+    # But hardware shows ON with 16A (user manually turned on and changed the limit)
     amina_charger._state_cache[AminaPropertyMap.ChargeLimit] = 16
     amina_charger._state_cache[AminaPropertyMap.SinglePhase] = False
     amina_charger._state_cache[AminaPropertyMap.State] = "ON"
@@ -167,8 +236,37 @@ def test_get_current_limit_detects_manual_override_when_limit_changed(amina_char
 
 
 def test_get_max_current_limit(amina_charger):
+    """Uses the hardware_current_limit (amp wheel) reported by the charger."""
+    amina_charger._state_cache[AminaPropertyMap.HardwareCurrentLimit] = 16
+    result = amina_charger.get_max_current_limit()
+    assert result == {Phase.L1: 16, Phase.L2: 16, Phase.L3: 16}
+
+
+def test_get_max_current_limit_missing(amina_charger):
+    """Falls back to the absolute Amina S max when the hardware limit is unknown."""
+    amina_charger._state_cache[AminaPropertyMap.HardwareCurrentLimit] = None
     result = amina_charger.get_max_current_limit()
     assert result == {Phase.L1: AMINA_HW_MAX_CURRENT, Phase.L2: AMINA_HW_MAX_CURRENT, Phase.L3: AMINA_HW_MAX_CURRENT}
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("10", 10),
+        (20.0, 20),
+        (AMINA_HW_MIN_CURRENT, AMINA_HW_MIN_CURRENT),
+        (AMINA_HW_MAX_CURRENT, AMINA_HW_MAX_CURRENT),
+        ("garbage", AMINA_HW_MAX_CURRENT),
+        (True, AMINA_HW_MAX_CURRENT),  # serialized "on"-like value: int(True) = 1, out of range
+        (0, AMINA_HW_MAX_CURRENT),
+        (40, AMINA_HW_MAX_CURRENT),
+    ],
+)
+def test_get_max_current_limit_parsing(amina_charger, value, expected):
+    """Hardware limit is parsed defensively and must be within 6-32A."""
+    amina_charger._state_cache[AminaPropertyMap.HardwareCurrentLimit] = value
+    result = amina_charger.get_max_current_limit()
+    assert result == dict.fromkeys(Phase, expected)
 
 
 def test_car_connected_true(amina_charger):
@@ -243,17 +341,14 @@ async def test_set_phase_mode_three(amina_charger):
 
 @pytest.mark.asyncio
 async def test_set_current_limit_above_minimum(amina_charger):
-    """Test setting current limit above hardware minimum sends ON + limit."""
+    """Above the hardware minimum only the limit is sent (on/off is left alone)."""
     with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
         await amina_charger.set_current_limit({Phase.L1: 20, Phase.L2: 18, Phase.L3: 15})
 
-        # Should send ON + ChargeLimit with minimum value (15)
+        # Should send ChargeLimit with minimum value (15), no ON
         mock_publish.assert_awaited_once_with(
             topic=amina_charger._topic_set,
-            payload={
-                AminaPropertyMap.State: "ON",
-                AminaPropertyMap.ChargeLimit: 15
-            }
+            payload={AminaPropertyMap.ChargeLimit: 15}
         )
 
         # Check that _last_commanded_limit is set
@@ -263,6 +358,7 @@ async def test_set_current_limit_above_minimum(amina_charger):
 @pytest.mark.asyncio
 async def test_set_current_limit_below_minimum(amina_charger):
     """Test setting current limit below hardware minimum sends OFF + 6A."""
+    amina_charger._state_cache[AminaPropertyMap.State] = True
     with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
         await amina_charger.set_current_limit({Phase.L1: 3, Phase.L2: 3, Phase.L3: 3})
 
@@ -275,23 +371,20 @@ async def test_set_current_limit_below_minimum(amina_charger):
             }
         )
 
-        # Check that _last_commanded_limit is set
+        # Check that _last_commanded_limit is set and that we own the pause
         assert amina_charger._last_commanded_limit == {Phase.L1: 3, Phase.L2: 3, Phase.L3: 3}
+        assert amina_charger._paused_by_us is True
 
 
 @pytest.mark.asyncio
 async def test_set_current_limit_at_minimum(amina_charger):
-    """Test setting current limit exactly at hardware minimum sends ON + 6A."""
+    """Test setting current limit exactly at hardware minimum sends 6A."""
     with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
         await amina_charger.set_current_limit({Phase.L1: 6, Phase.L2: 6, Phase.L3: 6})
 
-        # Should send ON + ChargeLimit 6
         mock_publish.assert_awaited_once_with(
             topic=amina_charger._topic_set,
-            payload={
-                AminaPropertyMap.State: "ON",
-                AminaPropertyMap.ChargeLimit: AMINA_HW_MIN_CURRENT
-            }
+            payload={AminaPropertyMap.ChargeLimit: AMINA_HW_MIN_CURRENT}
         )
 
 
@@ -301,14 +394,146 @@ async def test_set_current_limit_above_maximum(amina_charger):
     with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
         await amina_charger.set_current_limit({Phase.L1: 40, Phase.L2: 40, Phase.L3: 40})
 
-        # Should send ON + ChargeLimit clamped to 32
         mock_publish.assert_awaited_once_with(
             topic=amina_charger._topic_set,
-            payload={
-                AminaPropertyMap.State: "ON",
-                AminaPropertyMap.ChargeLimit: AMINA_HW_MAX_CURRENT
-            }
+            payload={AminaPropertyMap.ChargeLimit: AMINA_HW_MAX_CURRENT}
         )
+
+
+@pytest.mark.asyncio
+async def test_set_current_limit_capped_at_hardware_limit(amina_charger):
+    """A request above the amp-wheel setting is capped at hardware_current_limit."""
+    amina_charger._state_cache[AminaPropertyMap.HardwareCurrentLimit] = 16
+    with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
+        await amina_charger.set_current_limit({Phase.L1: 20, Phase.L2: 20, Phase.L3: 20})
+
+        mock_publish.assert_awaited_once_with(
+            topic=amina_charger._topic_set,
+            payload={AminaPropertyMap.ChargeLimit: 16}
+        )
+
+
+@pytest.mark.asyncio
+async def test_set_current_limit_resumes_own_pause(amina_charger):
+    """After pausing the charger ourselves, the next >=6A limit switches it back ON."""
+    amina_charger._state_cache[AminaPropertyMap.State] = True
+    with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
+        await amina_charger.set_current_limit(dict.fromkeys(Phase, 3))
+        amina_charger._state_cache[AminaPropertyMap.State] = False  # Z2M reports OFF
+
+        await amina_charger.set_current_limit(dict.fromkeys(Phase, 10))
+
+        assert mock_publish.await_args.kwargs["payload"] == {
+            AminaPropertyMap.ChargeLimit: 10,
+            AminaPropertyMap.State: "ON",
+        }
+        assert amina_charger._paused_by_us is False
+
+
+@pytest.mark.asyncio
+async def test_set_current_limit_keeps_own_pause_when_lowered_further(amina_charger):
+    """Lowering further while already paused by us keeps ownership of the pause."""
+    amina_charger._state_cache[AminaPropertyMap.State] = True
+    with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
+        await amina_charger.set_current_limit(dict.fromkeys(Phase, 4))
+        amina_charger._state_cache[AminaPropertyMap.State] = False  # our OFF
+        await amina_charger.set_current_limit(dict.fromkeys(Phase, 2))
+        assert amina_charger._paused_by_us is True
+
+        await amina_charger.set_current_limit(dict.fromkeys(Phase, 8))
+        assert mock_publish.await_args.kwargs["payload"] == {
+            AminaPropertyMap.ChargeLimit: 8,
+            AminaPropertyMap.State: "ON",
+        }
+
+
+@pytest.mark.asyncio
+async def test_set_current_limit_respects_external_off(amina_charger):
+    """
+    Never switch ON a charger that someone else switched OFF (#101).
+
+    E.g. a price scheduler pauses charging during expensive hours: the
+    balancer may still adjust the limit, but must not resume charging.
+    """
+    amina_charger._state_cache[AminaPropertyMap.State] = False  # external OFF
+    with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
+        await amina_charger.set_current_limit(dict.fromkeys(Phase, 12))
+        assert mock_publish.await_args.kwargs["payload"] == {
+            AminaPropertyMap.ChargeLimit: 12,
+        }
+
+        # A sub-6A pause while already off externally is not ours to resume
+        await amina_charger.set_current_limit(dict.fromkeys(Phase, 3))
+        assert amina_charger._paused_by_us is False
+        await amina_charger.set_current_limit(dict.fromkeys(Phase, 10))
+        assert mock_publish.await_args.kwargs["payload"] == {
+            AminaPropertyMap.ChargeLimit: 10,
+        }
+
+
+@pytest.mark.asyncio
+async def test_issue_101_external_off_on_keeps_balancing(amina_charger):
+    """
+    End-to-end through the PowerAllocator: the scenario from issue #101.
+
+    A price scheduler switches the charger OFF and ON during a session while
+    the balancer has lowered the limit to 10A. This must not be detected as a
+    manual override, the balancer must not switch the charger back ON while it
+    is off, and it must raise the limit again once there is headroom.
+    """
+    from time import time
+
+    from custom_components.evse_load_balancer.power_allocator import PowerAllocator
+
+    cache = amina_charger._state_cache
+    cache.update({
+        AminaPropertyMap.ChargeLimit: 10,
+        AminaPropertyMap.HardwareCurrentLimit: 16,
+        AminaPropertyMap.SinglePhase: False,
+        AminaPropertyMap.State: True,
+        AminaPropertyMap.EvConnected: True,
+        AminaPropertyMap.EvStatus: "Charging",
+        AminaPropertyMap.Charging: True,
+    })
+    amina_charger._last_commanded_limit = dict.fromkeys(Phase, 10)
+
+    allocator = PowerAllocator()
+    assert allocator.add_charger_and_initialize(amina_charger)
+    state = allocator._chargers[amina_charger.id]
+    # Session started at the hardware max; the balancer later lowered it to 10A
+    state.requested_current = dict.fromkeys(Phase, 16)
+    state.last_update_time = int(time()) - 60  # past the settle time
+
+    with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
+        # Scheduler switches the charger OFF; charge_limit stays 10
+        cache[AminaPropertyMap.State] = False
+        cache[AminaPropertyMap.EvStatus] = "EV Connected"
+        cache[AminaPropertyMap.Charging] = False
+        result = allocator.update_allocation(available_currents=dict.fromkeys(Phase, 4))
+        assert state.manual_override_detected is False
+        assert state.requested_current == dict.fromkeys(Phase, 16)
+
+        # The balancer may raise the limit while off, but must not switch it ON
+        assert result[amina_charger.id] == dict.fromkeys(Phase, 14)
+        await amina_charger.set_current_limit(result[amina_charger.id])
+        assert mock_publish.await_args.kwargs["payload"] == {
+            AminaPropertyMap.ChargeLimit: 14,
+        }
+        cache[AminaPropertyMap.ChargeLimit] = 14
+        allocator.update_applied_current(
+            amina_charger.id, dict.fromkeys(Phase, 14), int(time()) - 60
+        )
+
+        # Scheduler switches the charger back ON
+        cache[AminaPropertyMap.State] = True
+        cache[AminaPropertyMap.EvStatus] = "Charging"
+        cache[AminaPropertyMap.Charging] = True
+        result = allocator.update_allocation(available_currents=dict.fromkeys(Phase, 3))
+        assert state.manual_override_detected is False
+        assert state.requested_current == dict.fromkeys(Phase, 16)
+
+        # With headroom the balancer keeps raising, up to the hardware limit
+        assert result[amina_charger.id] == dict.fromkeys(Phase, 16)
 
 
 @pytest.mark.asyncio
@@ -316,6 +541,34 @@ async def test_async_setup(amina_charger):
     with patch.object(amina_charger, "async_setup_mqtt", new=AsyncMock()) as mock_setup:
         await amina_charger.async_setup()
         mock_setup.assert_awaited_once()
+    assert amina_charger._paused_by_us is False
+
+
+@pytest.mark.asyncio
+async def test_async_setup_reclaims_own_pause_after_restart(amina_charger):
+    """OFF at the 6A pause floor on startup is our own pause: resume it later."""
+    amina_charger._state_cache[AminaPropertyMap.State] = False
+    amina_charger._state_cache[AminaPropertyMap.ChargeLimit] = AMINA_HW_MIN_CURRENT
+    with patch.object(amina_charger, "async_setup_mqtt", new=AsyncMock()):
+        await amina_charger.async_setup()
+    assert amina_charger._paused_by_us is True
+
+    with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
+        await amina_charger.set_current_limit(dict.fromkeys(Phase, 10))
+        assert mock_publish.await_args.kwargs["payload"] == {
+            AminaPropertyMap.ChargeLimit: 10,
+            AminaPropertyMap.State: "ON",
+        }
+
+
+@pytest.mark.asyncio
+async def test_async_setup_does_not_claim_external_off(amina_charger):
+    """OFF with any other limit was switched off by someone else: leave it."""
+    amina_charger._state_cache[AminaPropertyMap.State] = False
+    amina_charger._state_cache[AminaPropertyMap.ChargeLimit] = 10
+    with patch.object(amina_charger, "async_setup_mqtt", new=AsyncMock()):
+        await amina_charger.async_setup()
+    assert amina_charger._paused_by_us is False
 
 
 @pytest.mark.asyncio
