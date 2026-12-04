@@ -27,7 +27,7 @@ from .const import (
     OvercurrentMode,
 )
 from .meters.meter import Meter, Phase
-from .power_allocator import PowerAllocator
+from .power_allocator import ManualOverride, PowerAllocator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -196,6 +196,28 @@ class EVSELoadBalancerCoordinator:
     def get_last_check_timestamp(self) -> datetime | None:
         """Get the timestamp of the last check cycle."""
         return self._last_check_timestamp
+
+    @property
+    def manual_override_active(self) -> bool:
+        """Return whether a manual override is currently active."""
+        return self._power_allocator.is_manual_override_active(self._charger.id)
+
+    @property
+    def manual_override(self) -> ManualOverride | None:
+        """Return the active manual override for the managed charger, if any."""
+        return self._power_allocator.get_manual_override(self._charger.id)
+
+    def set_manual_override(
+        self,
+        *,
+        active: bool,
+        limit: dict[Phase, int] | None = None,
+        since: int | None = None,
+    ) -> None:
+        """Lock or release the manual override for the managed charger."""
+        self._power_allocator.set_manual_override(
+            self._charger.id, active=active, limit=limit, since=since
+        )
 
     @callback
     def _execute_update_cycle(self, now: datetime) -> None:

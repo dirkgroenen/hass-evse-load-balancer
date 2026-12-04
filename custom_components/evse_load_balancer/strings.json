@@ -75,6 +75,26 @@
             "evse_available_current_l3": {
                 "name": "Available current L3"
             }
+        },
+        "switch": {
+            "evse_manual_override": {
+                "name": "Manual override",
+                "state_attributes": {
+                    "reason": {
+                        "name": "Reason",
+                        "state": {
+                            "detected": "Change detected",
+                            "locked": "Locked"
+                        }
+                    },
+                    "since": {
+                        "name": "Since"
+                    },
+                    "limit": {
+                        "name": "Limit"
+                    }
+                }
+            }
         }
     }
 }
