@@ -30,18 +30,60 @@ def test_add_charger_successful(power_allocator: PowerAllocator):
 
 
 def test_initialize(power_allocator: PowerAllocator):
-    """Test successfully adding a new charger."""
-    # Create a real mock charger with initial current of 10A
+    """Initialization requests the charger's max and keeps the applied limit."""
+    # Create a real mock charger with initial current of 10A (max 16A)
     mock_charger = MockCharger(initial_current=10, charger_id="charger1")
 
     power_allocator.add_charger_and_initialize(mock_charger)
 
     assert power_allocator._chargers["charger1"].requested_current == {
-        Phase.L1: 10, Phase.L2: 10, Phase.L3: 10
+        Phase.L1: 16, Phase.L2: 16, Phase.L3: 16
     }
     assert power_allocator._chargers["charger1"].last_applied_current == {
         Phase.L1: 10, Phase.L2: 10, Phase.L3: 10
     }
+
+
+def test_initialize_without_max_limit_falls_back_to_current(power_allocator: PowerAllocator):
+    """Without a known max, the current limit is used as requested current."""
+    mock_charger = MockCharger(initial_current=10, charger_id="charger1")
+    mock_charger._max_current_limit = None
+
+    power_allocator.add_charger_and_initialize(mock_charger)
+
+    assert power_allocator._chargers["charger1"].requested_current == dict.fromkeys(Phase, 10)
+
+
+def test_restart_mid_session_can_raise_above_initial_limit(power_allocator: PowerAllocator):
+    """
+    After a restart mid-session the limit can be raised above its startup value.
+
+    The balancer had lowered the charger to 10A before Home Assistant restarted.
+    The session is already running at initialization, so it is never seen as a
+    new session; requesting only the startup limit capped it at 10A for good.
+    """
+    charger = MockCharger(initial_current=10, max_current=16, charger_id="charger1")
+    charger.set_can_charge(True)  # session already running at startup
+    # Initialized lazily on the first allocation, as in the coordinator
+    power_allocator.add_charger(charger)
+
+    result = power_allocator.update_allocation(
+        available_currents=dict.fromkeys(Phase, 4)
+    )
+
+    state = power_allocator._chargers["charger1"]
+    assert state.manual_override_detected is False
+    assert result["charger1"] == dict.fromkeys(Phase, 14)
+
+    # ...and never above the charger's max
+    charger.set_current_limits(dict.fromkeys(Phase, 14))
+    power_allocator.update_applied_current(
+        "charger1", dict.fromkeys(Phase, 14), int(time()) - 60
+    )
+    result = power_allocator.update_allocation(
+        available_currents=dict.fromkeys(Phase, 10)
+    )
+    assert result["charger1"] == dict.fromkeys(Phase, 16)
 
 
 def test_get_current_limit(power_allocator: PowerAllocator):
@@ -84,7 +126,7 @@ def test_add_charger_and_initialize(power_allocator: PowerAllocator):
     assert power_allocator._chargers["charger1"].charger == mock_charger
     assert power_allocator._chargers["charger1"].initialized is True
     assert power_allocator._chargers["charger1"].requested_current == {
-        Phase.L1: 10, Phase.L2: 10, Phase.L3: 10
+        Phase.L1: 16, Phase.L2: 16, Phase.L3: 16
     }
     assert power_allocator._chargers["charger1"].last_applied_current == {
         Phase.L1: 10, Phase.L2: 10, Phase.L3: 10
@@ -268,11 +310,15 @@ def test_manual_override_detection_maintains_charger_reset_at_session_start(powe
     state: ChargerState = power_allocator._chargers["charger1"]
     state.detect_manual_override()
 
-    # Detecting manual override after setting charge will take the
-    # charger's max current and set it as requested.
     assert state._active_session is False
-    assert state.requested_current == dict.fromkeys(Phase, 10)
+    # Initialization already starts from the charger's max
+    assert state.requested_current == dict.fromkeys(Phase, 16)
 
+    # A manual override in a previous session lowered the requested current
+    state.requested_current = dict.fromkeys(Phase, 10)
+
+    # Detecting manual override at session start will take the
+    # charger's max current and set it as requested.
     charger.set_can_charge(True)  # start charging
 
     # Simulate new currents being applied to the charger from the outside
