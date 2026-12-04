@@ -74,7 +74,22 @@
         },
         "switch": {
             "evse_manual_override": {
-                "name": "Manuell overstyring"
+                "name": "Manuell overstyring",
+                "state_attributes": {
+                    "reason": {
+                        "name": "Årsak",
+                        "state": {
+                            "detected": "Endring oppdaga",
+                            "locked": "Låst"
+                        }
+                    },
+                    "since": {
+                        "name": "Sidan"
+                    },
+                    "limit": {
+                        "name": "Grense"
+                    }
+                }
             }
         }
     }

@@ -1,7 +1,11 @@
 """Tests for PowerAllocator class."""
 
 import pytest
-from custom_components.evse_load_balancer.power_allocator import ChargerState, PowerAllocator
+from custom_components.evse_load_balancer.power_allocator import (
+    ChargerState,
+    ManualOverrideReason,
+    PowerAllocator,
+)
 from custom_components.evse_load_balancer.const import Phase
 from .helpers.mock_charger import MockCharger
 from datetime import datetime
@@ -372,19 +376,119 @@ def test_set_manual_override_unknown_charger(power_allocator: PowerAllocator):
 def test_is_manual_override_active_reports_detected_or_locked(
     power_allocator: PowerAllocator,
 ):
-    """Test that the active state reflects either the auto or user flag."""
-    charger = MockCharger(initial_current=10, charger_id="charger1")
+    """The active state reflects a detected override or a user lock."""
+    charger = MockCharger(initial_current=10, max_current=16, charger_id="charger1")
+    charger.set_can_charge(True)
     power_allocator.add_charger_and_initialize(charger)
     state = power_allocator._chargers["charger1"]
 
     assert power_allocator.is_manual_override_active("charger1") is False
+    assert power_allocator.get_manual_override("charger1") is None
 
-    state.manual_override_detected = True
+    # The limit is changed outside the balancer: detected
+    state.last_update_time = int(time()) - 60
+    charger.set_current_limits(dict.fromkeys(Phase, 8))
+    state.detect_manual_override()
+
+    override = power_allocator.get_manual_override("charger1")
+    assert power_allocator.is_manual_override_active("charger1") is True
+    assert override.reason == ManualOverrideReason.DETECTED
+    assert override.limit == dict.fromkeys(Phase, 8)
+
+    # Locked by the user
+    power_allocator.set_manual_override("charger1", active=True)
+    override = power_allocator.get_manual_override("charger1")
+    assert override.reason == ManualOverrideReason.LOCKED
+    assert state.manual_override_locked is True
+
+
+def test_detected_override_stays_active_after_safety_cut(
+    power_allocator: PowerAllocator,
+):
+    """
+    A detected override stays visible after a cut clears the transient flag.
+
+    The cut resets manual_override_detected, but requested_current still holds
+    the charger at the overridden limit for the rest of the session.
+    """
+    charger = MockCharger(initial_current=16, max_current=16, charger_id="charger1")
+    charger.set_can_charge(True)
+    power_allocator.add_charger_and_initialize(charger)
+    state = power_allocator._chargers["charger1"]
+
+    # Changed to 10A in the charger's app, then an overcurrent cut follows
+    charger.set_current_limits(dict.fromkeys(Phase, 10))
+    result = power_allocator.update_allocation(dict.fromkeys(Phase, -2))
+
+    assert result["charger1"] == dict.fromkeys(Phase, 8)
+    assert state.manual_override_detected is False
+    assert state.requested_current == dict.fromkeys(Phase, 10)
+    override = power_allocator.get_manual_override("charger1")
+    assert override is not None
+    assert override.reason == ManualOverrideReason.DETECTED
+    assert override.limit == dict.fromkeys(Phase, 10)
+
+
+def test_new_session_lifts_detected_override(power_allocator: PowerAllocator):
+    """A new charging session resets to max and lifts a detected override."""
+    charger = MockCharger(initial_current=16, max_current=16, charger_id="charger1")
+    charger.set_can_charge(True)
+    power_allocator.add_charger_and_initialize(charger)
+    state = power_allocator._chargers["charger1"]
+
+    charger.set_current_limits(dict.fromkeys(Phase, 10))
+    state.detect_manual_override()
     assert power_allocator.is_manual_override_active("charger1") is True
 
-    state.manual_override_detected = False
-    state.manual_override_locked = True
-    assert power_allocator.is_manual_override_active("charger1") is True
+    charger.set_can_charge(False)  # car unplugged
+    state.detect_manual_override()
+    charger.set_can_charge(True)  # new session
+    state.detect_manual_override()
+
+    assert state.requested_current == dict.fromkeys(Phase, 16)
+    assert power_allocator.get_manual_override("charger1") is None
+
+
+def test_restored_lock_before_initialize_keeps_its_limit(
+    power_allocator: PowerAllocator,
+):
+    """
+    A lock restored after a restart (before initialization) keeps its limit.
+
+    Initialization would otherwise request the charger's max.
+    """
+    charger = MockCharger(initial_current=8, max_current=16, charger_id="charger1")
+    charger.set_can_charge(True)
+    power_allocator.add_charger(charger)  # initialized lazily, as in the coordinator
+
+    power_allocator.set_manual_override(
+        "charger1", active=True, limit=dict.fromkeys(Phase, 10), since=1_700_000_000
+    )
+    result = power_allocator.update_allocation(dict.fromkeys(Phase, 6))
+
+    state = power_allocator._chargers["charger1"]
+    assert state.requested_current == dict.fromkeys(Phase, 10)
+    # Raised back up to the lock, but not beyond
+    assert result["charger1"] == dict.fromkeys(Phase, 10)
+    override = power_allocator.get_manual_override("charger1")
+    assert override.reason == ManualOverrideReason.LOCKED
+    assert override.since == 1_700_000_000
+
+
+def test_lock_before_initialize_without_limit_holds_current(
+    power_allocator: PowerAllocator,
+):
+    """A lock set before initialization without a limit holds the current setting."""
+    charger = MockCharger(initial_current=8, max_current=16, charger_id="charger1")
+    charger.set_can_charge(True)
+    power_allocator.add_charger(charger)
+
+    power_allocator.set_manual_override("charger1", active=True)
+    power_allocator.update_allocation(dict.fromkeys(Phase, 6))
+
+    state = power_allocator._chargers["charger1"]
+    assert state.requested_current == dict.fromkeys(Phase, 8)
+    assert state.manual_override_locked is True
 
 
 def test_safety_cut_while_locked_keeps_lock(power_allocator: PowerAllocator):

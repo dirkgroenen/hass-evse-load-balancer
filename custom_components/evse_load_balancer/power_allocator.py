@@ -1,6 +1,8 @@
 """PowerAllocator for managing charger power allocation."""
 
 import logging
+from dataclasses import dataclass
+from enum import StrEnum, unique
 from math import floor
 from time import time
 
@@ -8,6 +10,30 @@ from .chargers.charger import Charger
 from .const import Phase
 
 _LOGGER = logging.getLogger(__name__)
+
+
+@unique
+class ManualOverrideReason(StrEnum):
+    """Why a charger is held by a manual override."""
+
+    # The charger limit was changed outside the balancer
+    DETECTED = "detected"
+    # Locked by the user via the manual override switch
+    LOCKED = "locked"
+
+
+@dataclass(frozen=True)
+class ManualOverride:
+    """
+    An active manual override.
+
+    While active the balancer won't raise the charger above `limit`;
+    overcurrent cuts still apply.
+    """
+
+    reason: ManualOverrideReason
+    since: int
+    limit: dict[Phase, int] | None
 
 
 class ChargerState:
@@ -21,13 +47,21 @@ class ChargerState:
         self.last_applied_current: dict[Phase, int] | None = None
         self.last_update_time: int = 0
         self.manual_override_detected: bool = False
-        # User-initiated lock via the manual override switch. Kept separate from
-        # manual_override_detected: that flag is auto-cleared by
-        # update_allocation() on any applied change (including safety cuts) and
-        # must keep its lifecycle. In-memory only, does not survive a HA restart.
-        self.manual_override_locked: bool = False
+        # The manual override holding requested_current, if any. Kept separate
+        # from manual_override_detected: that flag is auto-cleared by
+        # update_allocation() on any applied change (including safety cuts),
+        # while the override lasts until it is lifted: by a new session (a
+        # detected override) or by the switch. A user lock is restored after a
+        # restart by the switch entity.
+        self.override_reason: ManualOverrideReason | None = None
+        self.override_since: int | None = None
         self.initialized: bool = False
         self._active_session: bool = False
+
+    @property
+    def manual_override_locked(self) -> bool:
+        """Return whether the user locked the charger via the switch."""
+        return self.override_reason == ManualOverrideReason.LOCKED
 
     def initialize(self) -> bool:
         """Initialize with current charger settings."""
@@ -37,16 +71,22 @@ class ChargerState:
 
         current_limits = self.charger.get_current_limit()
         if current_limits:
-            # Start from the charger's max, the same as when a new session
-            # starts. Initialization happens on the first allocation after a
-            # (re)start, typically in a session that is already running and is
-            # therefore never seen as a new one. Taking the current limit as
-            # requested would cap that whole session at a possibly reduced value,
-            # as we can't tell whether it was set by us before the restart or by
-            # the user. The applied limit is left as is, so nothing jumps: the
-            # limit is only raised gradually as headroom allows.
-            max_limits = self.charger.get_max_current_limit()
-            self.requested_current = dict(max_limits or current_limits)
+            if self.manual_override_locked:
+                # A lock restored before initialization keeps its limit, or
+                # holds the charger at its current setting.
+                self.requested_current = dict(self.requested_current or current_limits)
+            else:
+                # Start from the charger's max, the same as when a new session
+                # starts. Initialization happens on the first allocation after a
+                # (re)start, typically in a session that is already running and
+                # is therefore never seen as a new one. Taking the current limit
+                # as requested would cap that whole session at a possibly
+                # reduced value, as we can't tell whether it was set by us
+                # before the restart or by the user. The applied limit is left
+                # as is, so nothing jumps: the limit is only raised gradually as
+                # headroom allows.
+                max_limits = self.charger.get_max_current_limit()
+                self.requested_current = dict(max_limits or current_limits)
             self.last_applied_current = dict(current_limits)
             self._active_session = self.charger.can_charge()
             _LOGGER.info(
@@ -78,6 +118,8 @@ class ChargerState:
             max_limits = self.charger.get_max_current_limit()
             if max_limits:
                 self.requested_current = dict(max_limits)
+                # A new session lifts a detected override
+                self._clear_override()
                 _LOGGER.info(
                     "New charging session detected for %s, resetting to maximum: %s",
                     self.charger.id,
@@ -97,6 +139,9 @@ class ChargerState:
             self.requested_current = dict(current_setting)
             self.last_applied_current = dict(current_setting)
             self.manual_override_detected = True
+            # A user lock stays a lock, now holding the new setting
+            if not self.manual_override_locked:
+                self._set_override(ManualOverrideReason.DETECTED)
             _LOGGER.info(
                 "Manual override detected for charger. New requested current: %s",
                 current_setting,
@@ -105,26 +150,53 @@ class ChargerState:
         # Always set active_session
         self._active_session = is_charging
 
-    def set_manual_override(self, *, active: bool) -> None:
+    def set_manual_override(
+        self,
+        *,
+        active: bool,
+        limit: dict[Phase, int] | None = None,
+        since: int | None = None,
+    ) -> None:
         """
         Manually lock or release the charger's requested capacity.
 
-        Locking freezes requested_current at the charger's current setting so
+        Locking freezes requested_current at `limit` (given when a lock is
+        restored after a restart) or else at the charger's current setting, so
         the balancer won't increase it; overcurrent cuts still apply. Releasing
         restores requested_current to the charger's maximum, mirroring the
         new-session reset in detect_manual_override().
         """
         if active:
-            current_setting = self.get_current_limit()
-            if current_setting:
-                self.requested_current = dict(current_setting)
-            self.manual_override_locked = True
+            lock_limit = limit or self.get_current_limit()
+            if lock_limit:
+                self.requested_current = dict(lock_limit)
+            self._set_override(ManualOverrideReason.LOCKED, since=since)
         else:
             max_limits = self.charger.get_max_current_limit()
             if max_limits:
                 self.requested_current = dict(max_limits)
-            self.manual_override_locked = False
+            self._clear_override()
             self.manual_override_detected = False
+
+    def get_manual_override(self) -> ManualOverride | None:
+        """Return the active manual override, if any."""
+        if self.override_reason is None or self.override_since is None:
+            return None
+        return ManualOverride(
+            reason=self.override_reason,
+            since=self.override_since,
+            limit=dict(self.requested_current) if self.requested_current else None,
+        )
+
+    def _set_override(
+        self, reason: ManualOverrideReason, *, since: int | None = None
+    ) -> None:
+        self.override_reason = reason
+        self.override_since = since if since is not None else int(time())
+
+    def _clear_override(self) -> None:
+        self.override_reason = None
+        self.override_since = None
 
     def get_current_limit(self) -> dict[Phase, int] | None:
         """Get the current limit of the charger."""
@@ -264,25 +336,38 @@ class PowerAllocator:
             "Updated applied current for charger %s: %s", charger_id, applied_current
         )
 
-    def set_manual_override(self, charger_id: str, *, active: bool) -> None:
+    def set_manual_override(
+        self,
+        charger_id: str,
+        *,
+        active: bool,
+        limit: dict[Phase, int] | None = None,
+        since: int | None = None,
+    ) -> None:
         """Lock or release the manual override for a specific charger."""
         if charger_id not in self._chargers:
             _LOGGER.warning("Charger %s not found in PowerAllocator", charger_id)
             return
 
-        self._chargers[charger_id].set_manual_override(active=active)
+        self._chargers[charger_id].set_manual_override(
+            active=active, limit=limit, since=since
+        )
         _LOGGER.info(
             "Manual override %s for charger %s",
             "locked" if active else "released",
             charger_id,
         )
 
-    def is_manual_override_active(self, charger_id: str) -> bool:
-        """Return whether a manual override is currently active for a charger."""
+    def get_manual_override(self, charger_id: str) -> ManualOverride | None:
+        """Return the active manual override for a charger, if any."""
         state = self._chargers.get(charger_id)
         if state is None:
-            return False
-        return state.manual_override_detected or state.manual_override_locked
+            return None
+        return state.get_manual_override()
+
+    def is_manual_override_active(self, charger_id: str) -> bool:
+        """Return whether a manual override is currently active for a charger."""
+        return self.get_manual_override(charger_id) is not None
 
     def _allocate_current(
         self, available_currents: dict[Phase, int]

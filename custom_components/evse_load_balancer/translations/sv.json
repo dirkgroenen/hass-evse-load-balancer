@@ -74,7 +74,22 @@
         },
         "switch": {
             "evse_manual_override": {
-                "name": "Manuell åsidosättning"
+                "name": "Manuell åsidosättning",
+                "state_attributes": {
+                    "reason": {
+                        "name": "Orsak",
+                        "state": {
+                            "detected": "Ändring upptäckt",
+                            "locked": "Låst"
+                        }
+                    },
+                    "since": {
+                        "name": "Sedan"
+                    },
+                    "limit": {
+                        "name": "Gräns"
+                    }
+                }
             }
         }
     }
