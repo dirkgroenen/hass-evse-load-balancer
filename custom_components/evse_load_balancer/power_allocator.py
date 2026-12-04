@@ -32,10 +32,23 @@ class ChargerState:
 
         current_limits = self.charger.get_current_limit()
         if current_limits:
-            self.requested_current = dict(current_limits)
+            # Start from the charger's max, the same as when a new session
+            # starts. Initialization happens on the first allocation after a
+            # (re)start, typically in a session that is already running and is
+            # therefore never seen as a new one. Taking the current limit as
+            # requested would cap that whole session at a possibly reduced value,
+            # as we can't tell whether it was set by us before the restart or by
+            # the user. The applied limit is left as is, so nothing jumps: the
+            # limit is only raised gradually as headroom allows.
+            max_limits = self.charger.get_max_current_limit()
+            self.requested_current = dict(max_limits or current_limits)
             self.last_applied_current = dict(current_limits)
             self._active_session = self.charger.can_charge()
-            _LOGGER.info("Charger initialized with limits: %s", current_limits)
+            _LOGGER.info(
+                "Charger initialized with limits: %s, requested: %s",
+                current_limits,
+                self.requested_current,
+            )
             self.initialized = True
             return True
 
