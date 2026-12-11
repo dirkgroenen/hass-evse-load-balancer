@@ -2,9 +2,12 @@
 
 import logging
 from enum import StrEnum, unique
+from time import monotonic
+from typing import Any
 
+from homeassistant.components.mqtt.models import ReceiveMessage
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntry
 
 from ..const import (  # noqa: TID252
@@ -32,6 +35,11 @@ class AminaPropertyMap(StrEnum):
     EvStatus = "ev_status"
     Charging = "charging"
     State = "state"
+    # Measurements, used to detect charging when the status is stale
+    TotalActivePower = "total_active_power"  # kW
+    CurrentL1 = "current"  # A
+    CurrentL2 = "current_phase_b"  # A
+    CurrentL3 = "current_phase_c"  # A
 
     @staticmethod
     def gettable() -> list[StrEnum]:
@@ -41,15 +49,34 @@ class AminaPropertyMap(StrEnum):
             AminaPropertyMap.HardwareCurrentLimit,
             AminaPropertyMap.SinglePhase,
             AminaPropertyMap.State,
+            # Reading ev_status also refreshes ev_connected and charging: Z2M
+            # derives all three from the same evStatus bitmap.
+            AminaPropertyMap.EvStatus,
         ]
 
 
 @unique
 class AminaStatusMap(StrEnum):
-    """Map Amina charger statuses to string representations."""
+    """
+    Map Amina ev_status values, lowercased and without the ", Derated" suffix.
 
+    @see https://github.com/Koenkk/zigbee-herdsman-converters/blob/master/src/devices/amina.ts
+    """
+
+    NotConnected = "not connected"
+    EvConnected = "ev connected"
+    ReadyToCharge = "ready to charge"
     Charging = "charging"
-    ReadyToCharge = "ready_to_charge"
+    ChargingPaused = "charging paused"
+
+
+# ev_status values meaning a car is connected
+AMINA_CONNECTED_STATUSES = (
+    AminaStatusMap.EvConnected,
+    AminaStatusMap.ReadyToCharge,
+    AminaStatusMap.Charging,
+    AminaStatusMap.ChargingPaused,
+)
 
 
 @unique
@@ -63,6 +90,14 @@ class AminaStateMap(StrEnum):
 # Hardware limits for Amina S
 AMINA_HW_MAX_CURRENT = 32
 AMINA_HW_MIN_CURRENT = 6
+
+# Measured load that means the charger is delivering current, whatever its
+# status says (a single-phase car at the 6A minimum draws ~1.4kW).
+AMINA_DRAWING_POWER_THRESHOLD_KW = 1.0
+AMINA_DRAWING_CURRENT_THRESHOLD_A = 2.0
+
+# Minimum seconds between re-reads of a status that contradicts the load
+AMINA_STATUS_REFRESH_INTERVAL = 60
 
 
 class AminaCharger(Zigbee2Mqtt, Charger):
@@ -97,6 +132,13 @@ class AminaCharger(Zigbee2Mqtt, Charger):
         # be used by other integrations (e.g. a price scheduler), and an external
         # OFF must be respected.
         self._paused_by_us: bool = False
+
+        # A lost Zigbee report can leave ev_status stale ("Not Connected" while
+        # charging) for a whole session, as it is only reported on change.
+        # Track a status contradicting the measured load, so it is logged once
+        # and re-read at a limited rate.
+        self._status_mismatch: bool = False
+        self._last_status_refresh: float | None = None
 
     @staticmethod
     def is_charger_device(device: DeviceEntry) -> bool:
@@ -277,27 +319,128 @@ class AminaCharger(Zigbee2Mqtt, Charger):
 
         return hw_limit
 
+    @callback
+    def message_received(self, msg: ReceiveMessage) -> None:
+        """Handle a state message, then check the status against the load."""
+        super().message_received(msg)
+        self._check_status_matches_load()
+
     def car_connected(self) -> bool:
-        """Return whether the car is connected."""
-        return bool(self._state_cache.get(AminaPropertyMap.EvConnected, False))
+        """
+        Return whether the car is connected.
+
+        A charger delivering current has a car connected, also when a lost
+        Zigbee report left ev_status stale ("Not Connected" while charging).
+        """
+        return self._status_says_connected() or self._is_drawing_power()
 
     def is_charging(self) -> bool:
-        """Return whether the car is charging."""
-        return bool(self._state_cache.get(AminaPropertyMap.Charging, False))
+        """Return whether the car is charging (reported, or measured)."""
+        return (
+            bool(self._state_cache.get(AminaPropertyMap.Charging, False))
+            or self._get_status() == AminaStatusMap.Charging
+            or self._is_drawing_power()
+        )
 
     def can_charge(self) -> bool:
-        """Return if car is connected and accepting charge."""
-        if not self.car_connected():
-            return False
+        """
+        Return if car is connected and accepting charge.
 
-        ev_status = str(
-            self._state_cache.get(AminaPropertyMap.EvStatus, "unknown")
-        ).lower()
+        Every status with a car connected counts, also "Charging Paused": the
+        balancer must keep managing a paused session to be able to resume it.
+        """
+        return self.car_connected()
 
+    def _get_status(self) -> str | None:
+        """Return ev_status lowercased and without the ", Derated" suffix."""
+        status = self._state_cache.get(AminaPropertyMap.EvStatus)
+        if not isinstance(status, str):
+            return None
+        return status.split(",", 1)[0].strip().lower()
+
+    def _status_says_connected(self) -> bool:
+        """Return whether the reported status says a car is connected."""
         return (
-            ev_status in (AminaStatusMap.Charging, AminaStatusMap.ReadyToCharge)
-            or "connected" in ev_status
+            bool(self._state_cache.get(AminaPropertyMap.EvConnected, False))
+            or self._get_status() in AMINA_CONNECTED_STATUSES
         )
+
+    def _is_drawing_power(self) -> bool:
+        """
+        Return whether the measured load shows the charger delivering current.
+
+        total_active_power decides when known, as it is re-read along with the
+        status when the two disagree; the per-phase currents are only used
+        when it is unknown.
+        """
+        power = self._as_float(self._state_cache.get(AminaPropertyMap.TotalActivePower))
+        if power is not None:
+            return power >= AMINA_DRAWING_POWER_THRESHOLD_KW
+        return any(
+            current is not None and current >= AMINA_DRAWING_CURRENT_THRESHOLD_A
+            for current in (
+                self._as_float(self._state_cache.get(prop))
+                for prop in (
+                    AminaPropertyMap.CurrentL1,
+                    AminaPropertyMap.CurrentL2,
+                    AminaPropertyMap.CurrentL3,
+                )
+            )
+        )
+
+    def _check_status_matches_load(self) -> None:
+        """
+        Detect a status contradicting the measured load.
+
+        The charger is then treated as charging (see car_connected()). Warn
+        once, and re-read status and power from the charger at a limited rate:
+        either one may be the stale value.
+        """
+        if self._status_says_connected() or not self._is_drawing_power():
+            self._status_mismatch = False
+            return
+
+        if not self._status_mismatch:
+            self._status_mismatch = True
+            self._LOGGER.warning(
+                "Amina '%s' is drawing current (total_active_power: %s kW) but "
+                "reports ev_status '%s'; treating it as charging and re-reading "
+                "its status",
+                self._z2m_name,
+                self._state_cache.get(AminaPropertyMap.TotalActivePower),
+                self._state_cache.get(AminaPropertyMap.EvStatus),
+            )
+        self._request_status_refresh()
+
+    def _request_status_refresh(self) -> None:
+        """Re-read status and power from the charger, at most once per interval."""
+        now = monotonic()
+        if (
+            self._last_status_refresh is not None
+            and now - self._last_status_refresh < AMINA_STATUS_REFRESH_INTERVAL
+        ):
+            return
+        self._last_status_refresh = now
+        # The response arrives on the state topic and updates the cache
+        self.hass.async_create_task(
+            self._async_mqtt_publish(
+                topic=self._topic_get_base,
+                payload={
+                    AminaPropertyMap.EvStatus: "",
+                    AminaPropertyMap.TotalActivePower: "",
+                },
+            )
+        )
+
+    @staticmethod
+    def _as_float(value: Any) -> float | None:
+        """Return value as a float, or None when it is not numeric."""
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
 
     def has_synced_phase_limits(self) -> bool:
         """Return whether the charger has synced phase limits."""

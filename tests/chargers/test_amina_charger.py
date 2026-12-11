@@ -1,3 +1,4 @@
+import json
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 from custom_components.evse_load_balancer.const import (
@@ -66,6 +67,7 @@ def test_correct_gettable_prop_initialization(amina_charger):
         "hardware_current_limit",
         "single_phase",
         "state",
+        "ev_status",
     }
 
 
@@ -313,10 +315,252 @@ def test_can_charge_true_connected_status(amina_charger):
     assert amina_charger.can_charge() is True
 
 
-def test_can_charge_false_other_status(amina_charger):
-    amina_charger._state_cache[AminaPropertyMap.EvConnected] = True
-    amina_charger._state_cache[AminaPropertyMap.EvStatus] = "not_ready"
+def test_can_charge_false_not_connected_status(amina_charger):
+    amina_charger._state_cache[AminaPropertyMap.EvConnected] = False
+    amina_charger._state_cache[AminaPropertyMap.EvStatus] = "Not Connected"
     assert amina_charger.can_charge() is False
+
+
+@pytest.mark.parametrize(
+    "ev_status",
+    [
+        "EV Connected",
+        "Ready to charge",
+        "Charging",
+        "Charging Paused",
+        "Charging, Derated",
+        "Ready to charge, Derated",
+    ],
+)
+def test_can_charge_true_for_real_connected_statuses(amina_charger, ev_status):
+    """The ev_status strings Z2M publishes, including the Derated suffix."""
+    amina_charger._state_cache[AminaPropertyMap.EvStatus] = ev_status
+    assert amina_charger.car_connected() is True
+    assert amina_charger.can_charge() is True
+
+
+@pytest.mark.parametrize(
+    "ev_status", ["Not Connected", "Not Connected, Derated", None, 3]
+)
+def test_can_charge_false_without_connected_status(amina_charger, ev_status):
+    amina_charger._state_cache[AminaPropertyMap.EvStatus] = ev_status
+    assert amina_charger.can_charge() is False
+
+
+def test_is_charging_from_status_with_derated_suffix(amina_charger):
+    amina_charger._state_cache[AminaPropertyMap.EvStatus] = "Charging, Derated"
+    assert amina_charger.is_charging() is True
+
+
+def _stale_not_connected(cache, **load):
+    """Status left at 'Not Connected' by a lost report, while the car charges."""
+    cache.update({
+        AminaPropertyMap.EvStatus: "Not Connected",
+        AminaPropertyMap.EvConnected: False,
+        AminaPropertyMap.Charging: False,
+    })
+    cache.update(load)
+
+
+def _z2m_message(charger, **payload):
+    """A Zigbee2MQTT state message as received on the charger's state topic."""
+    return MagicMock(topic=charger._topic_state, payload=json.dumps(payload))
+
+
+# Payload as published by Z2M during the field incident: charging at ~19A per
+# phase while ev_status was stuck at "Not Connected"
+STALE_STATUS_PAYLOAD = {
+    "ev_status": "Not Connected",
+    "ev_connected": False,
+    "charging": False,
+    "total_active_power": 12.9,
+    "current": 19.1,
+    "current_phase_b": 19.35,
+    "current_phase_c": 19.2,
+}
+
+
+@pytest.mark.parametrize(
+    "load",
+    [
+        {AminaPropertyMap.TotalActivePower: 12.9},
+        {AminaPropertyMap.TotalActivePower: "1.4"},
+        # Without a known power the per-phase currents are used
+        {AminaPropertyMap.CurrentL2: 19.35},
+    ],
+)
+def test_stale_status_with_load_counts_as_charging(amina_charger, load):
+    """Charging at ~19A/phase with ev_status stuck at 'Not Connected'."""
+    _stale_not_connected(amina_charger._state_cache, **load)
+    assert amina_charger.car_connected() is True
+    assert amina_charger.can_charge() is True
+    assert amina_charger.is_charging() is True
+
+
+@pytest.mark.parametrize(
+    "load",
+    [
+        {},
+        {AminaPropertyMap.TotalActivePower: 0.2, AminaPropertyMap.CurrentL1: 0.5},
+        {AminaPropertyMap.TotalActivePower: "unknown"},
+        # A known power decides over (possibly stale) currents
+        {AminaPropertyMap.TotalActivePower: 0.0, AminaPropertyMap.CurrentL2: 19.35},
+    ],
+)
+def test_no_load_without_connected_status_is_not_charging(amina_charger, load):
+    _stale_not_connected(amina_charger._state_cache, **load)
+    assert amina_charger.can_charge() is False
+    assert amina_charger.is_charging() is False
+
+
+def test_status_methods_have_no_side_effects(amina_charger, caplog):
+    """The coordinator polls these every second; they must only read the cache."""
+    _stale_not_connected(
+        amina_charger._state_cache, **{AminaPropertyMap.TotalActivePower: 12.9}
+    )
+    with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
+        for _ in range(3):
+            assert amina_charger.can_charge() is True
+            assert amina_charger.car_connected() is True
+            assert amina_charger.is_charging() is True
+    mock_publish.assert_not_called()
+    assert "re-reading" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stale_status_is_reread_rate_limited_and_warned_once(
+    hass, amina_charger, caplog
+):
+    with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
+        for _ in range(5):  # Z2M publishes the state with every report
+            amina_charger.message_received(
+                _z2m_message(amina_charger, **STALE_STATUS_PAYLOAD)
+            )
+        await hass.async_block_till_done()
+
+        assert amina_charger.can_charge() is True
+        mock_publish.assert_awaited_once_with(
+            topic=amina_charger._topic_get_base,
+            payload={
+                AminaPropertyMap.EvStatus: "",
+                AminaPropertyMap.TotalActivePower: "",
+            },
+        )
+        assert caplog.text.count("re-reading its status") == 1
+
+        # Past the refresh interval it is read again, without a new warning
+        amina_charger._last_status_refresh -= 61
+        amina_charger.message_received(
+            _z2m_message(amina_charger, **STALE_STATUS_PAYLOAD)
+        )
+        await hass.async_block_till_done()
+        assert mock_publish.await_count == 2
+        assert caplog.text.count("re-reading its status") == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_status_corrected_by_reread(hass, amina_charger, caplog):
+    """The re-read status arrives; a later lost report warns again."""
+    with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
+        amina_charger.message_received(
+            _z2m_message(amina_charger, **STALE_STATUS_PAYLOAD)
+        )
+        # Response to the /get request
+        amina_charger.message_received(
+            _z2m_message(
+                amina_charger, ev_status="Charging", ev_connected=True, charging=True
+            )
+        )
+        assert amina_charger._status_mismatch is False
+        assert amina_charger.can_charge() is True
+
+        # A later session loses its report again
+        amina_charger._last_status_refresh = None
+        amina_charger.message_received(
+            _z2m_message(amina_charger, **STALE_STATUS_PAYLOAD)
+        )
+        await hass.async_block_till_done()
+
+    assert mock_publish.await_count == 2
+    assert caplog.text.count("re-reading its status") == 2
+
+
+@pytest.mark.asyncio
+async def test_stale_power_is_reread_too(hass, amina_charger):
+    """A lost power report (charging stopped) is corrected by the same re-read."""
+    with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
+        # Car unplugged, but the report of power dropping to 0 was lost
+        amina_charger.message_received(
+            _z2m_message(
+                amina_charger,
+                ev_status="Not Connected",
+                ev_connected=False,
+                charging=False,
+                total_active_power=12.9,
+            )
+        )
+        await hass.async_block_till_done()
+        assert amina_charger.can_charge() is True
+        mock_publish.assert_awaited_once()
+
+        # Response to the /get request
+        amina_charger.message_received(
+            _z2m_message(amina_charger, total_active_power=0)
+        )
+        assert amina_charger.can_charge() is False
+        assert amina_charger._status_mismatch is False
+
+
+def test_consistent_messages_do_not_reread(amina_charger, caplog):
+    with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
+        amina_charger.message_received(
+            _z2m_message(
+                amina_charger,
+                ev_status="Charging",
+                ev_connected=True,
+                charging=True,
+                total_active_power=12.9,
+            )
+        )
+        amina_charger.message_received(
+            _z2m_message(
+                amina_charger,
+                ev_status="Not Connected",
+                ev_connected=False,
+                charging=False,
+                total_active_power=0,
+            )
+        )
+    mock_publish.assert_not_called()
+    assert "re-reading" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stale_status_keeps_fuse_protection_active(hass, amina_charger):
+    """End-to-end: with a stale status the allocator still cuts on overcurrent."""
+    from custom_components.evse_load_balancer.power_allocator import PowerAllocator
+
+    cache = amina_charger._state_cache
+    cache.update({
+        AminaPropertyMap.ChargeLimit: 20,
+        AminaPropertyMap.HardwareCurrentLimit: 25,
+        AminaPropertyMap.SinglePhase: False,
+        AminaPropertyMap.State: True,
+    })
+    _stale_not_connected(cache, **{AminaPropertyMap.TotalActivePower: 12.9})
+
+    with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()):
+        allocator = PowerAllocator()
+        assert allocator.add_charger_and_initialize(amina_charger)
+        assert allocator.should_monitor() is True
+
+        # 11.8A over a 25A fuse on L1
+        result = allocator.update_allocation(
+            available_currents={Phase.L1: -12, Phase.L2: 0, Phase.L3: 0}
+        )
+        await hass.async_block_till_done()
+
+    assert result[amina_charger.id] == dict.fromkeys(Phase, 8)
 
 
 @pytest.mark.asyncio
