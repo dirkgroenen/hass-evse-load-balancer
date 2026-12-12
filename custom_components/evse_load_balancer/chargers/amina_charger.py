@@ -113,6 +113,9 @@ class AminaCharger(Zigbee2Mqtt, Charger):
     async def async_setup(self) -> None:
         """Set up the Amina charger."""
         await self.async_setup_mqtt()
+
+    def _on_state_initialized(self) -> None:
+        """Act on the initial state, read once MQTT is connected."""
         self._restore_pause_ownership()
 
     def _restore_pause_ownership(self) -> None:
