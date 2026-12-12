@@ -65,7 +65,7 @@ class ChargerState:
         is_charging = self.charger.can_charge()
 
         if is_charging and not self._active_session:
-            max_limits = self.charger.get_max_current_limit()
+            max_limits = self.get_max_current_limit()
             if max_limits:
                 self.requested_current = dict(max_limits)
                 _LOGGER.info(

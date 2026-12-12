@@ -154,6 +154,23 @@ def test_unreadable_max_does_not_block_cut_on_other_phase(
     assert result["charger1"] == {Phase.L1: 20, Phase.L2: 12, Phase.L3: 20}
 
 
+def test_unreadable_max_at_session_start_does_not_block_cut(
+    power_allocator: PowerAllocator,
+):
+    """A max that can't be read when a new session starts doesn't stop a cut."""
+    charger = MockCharger(initial_current=16, max_current=20, charger_id="charger1")
+    power_allocator.add_charger_and_initialize(charger)
+
+    # A new session starts while the max entity is unavailable
+    charger.set_can_charge(True)
+    charger.get_max_current_limit = MagicMock(side_effect=ValueError("unavailable"))
+    result = power_allocator.update_allocation(
+        available_currents=dict.fromkeys(Phase, -4)
+    )
+
+    assert result["charger1"] == dict.fromkeys(Phase, 12)
+
+
 def test_initialize_with_unreadable_max_falls_back_to_current(
     power_allocator: PowerAllocator,
 ):
