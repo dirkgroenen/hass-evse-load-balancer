@@ -32,10 +32,23 @@ class ChargerState:
 
         current_limits = self.charger.get_current_limit()
         if current_limits:
-            self.requested_current = dict(current_limits)
+            # Start from the charger's max, the same as when a new session
+            # starts. Initialization happens on the first allocation after a
+            # (re)start, typically in a session that is already running and is
+            # therefore never seen as a new one. Taking the current limit as
+            # requested would cap that whole session at a possibly reduced value,
+            # as we can't tell whether it was set by us before the restart or by
+            # the user. The applied limit is left as is, so nothing jumps: the
+            # limit is only raised gradually as headroom allows.
+            max_limits = self.get_max_current_limit()
+            self.requested_current = dict(max_limits or current_limits)
             self.last_applied_current = dict(current_limits)
             self._active_session = self.charger.can_charge()
-            _LOGGER.info("Charger initialized with limits: %s", current_limits)
+            _LOGGER.info(
+                "Charger initialized with limits: %s, requested: %s",
+                current_limits,
+                self.requested_current,
+            )
             self.initialized = True
             return True
 
@@ -52,7 +65,7 @@ class ChargerState:
         is_charging = self.charger.can_charge()
 
         if is_charging and not self._active_session:
-            max_limits = self.charger.get_max_current_limit()
+            max_limits = self.get_max_current_limit()
             if max_limits:
                 self.requested_current = dict(max_limits)
                 _LOGGER.info(
@@ -91,6 +104,24 @@ class ChargerState:
             return self.last_applied_current
 
         return self.charger.get_current_limit()
+
+    def get_max_current_limit(self) -> dict[Phase, int] | None:
+        """
+        Get the charger's max, or None if it can't be read right now.
+
+        Some chargers parse the state of their max entity without checking it,
+        so an unavailable entity raises. That must not abort the allocation,
+        which also makes the cuts on overcurrent.
+        """
+        try:
+            return self.charger.get_max_current_limit()
+        except (TypeError, ValueError) as err:
+            _LOGGER.debug(
+                "Max current of charger %s can't be read right now: %s",
+                self.charger.id,
+                err,
+            )
+            return None
 
 
 class PowerAllocator:
@@ -316,6 +347,14 @@ class PowerAllocator:
 
             current = current_setting[phase]
             requested = state.requested_current[phase]
+
+            # Never above the charger's current max: it may only become known,
+            # or change, after requested_current was set at a session start.
+            # Requesting more makes the charger clamp the limit itself.
+            max_limits = state.get_max_current_limit()
+            phase_max = max_limits.get(phase) if max_limits else None
+            if phase_max is not None:
+                requested = min(requested, phase_max)
 
             if requested > current:
                 potential = requested - current
