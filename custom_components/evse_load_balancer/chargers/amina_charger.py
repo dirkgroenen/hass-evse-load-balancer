@@ -246,7 +246,7 @@ class AminaCharger(Zigbee2Mqtt, Charger):
 
     def _get_hardware_max_current(self) -> int:
         """
-        Get the max current allowed by the charger's hardware setting (amp wheel).
+        Get the charger's configured maximum current (hardware_current_limit).
 
         Falls back to the absolute Amina S maximum when the value is not (yet)
         known or outside the valid range.

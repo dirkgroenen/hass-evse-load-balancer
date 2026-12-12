@@ -236,7 +236,7 @@ def test_get_current_limit_detects_manual_override_when_limit_changed(amina_char
 
 
 def test_get_max_current_limit(amina_charger):
-    """Uses the hardware_current_limit (amp wheel) reported by the charger."""
+    """Uses the configured maximum (hardware_current_limit) reported by the charger."""
     amina_charger._state_cache[AminaPropertyMap.HardwareCurrentLimit] = 16
     result = amina_charger.get_max_current_limit()
     assert result == {Phase.L1: 16, Phase.L2: 16, Phase.L3: 16}
@@ -402,7 +402,7 @@ async def test_set_current_limit_above_maximum(amina_charger):
 
 @pytest.mark.asyncio
 async def test_set_current_limit_capped_at_hardware_limit(amina_charger):
-    """A request above the amp-wheel setting is capped at hardware_current_limit."""
+    """A request above the configured maximum is capped at hardware_current_limit."""
     amina_charger._state_cache[AminaPropertyMap.HardwareCurrentLimit] = 16
     with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
         await amina_charger.set_current_limit({Phase.L1: 20, Phase.L2: 20, Phase.L3: 20})
