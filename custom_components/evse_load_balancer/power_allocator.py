@@ -330,6 +330,14 @@ class PowerAllocator:
             current = current_setting[phase]
             requested = state.requested_current[phase]
 
+            # Never above the charger's current max: it may only become known,
+            # or change, after requested_current was set at a session start.
+            # Requesting more makes the charger clamp the limit itself.
+            max_limits = state.charger.get_max_current_limit()
+            phase_max = max_limits.get(phase) if max_limits else None
+            if phase_max is not None:
+                requested = min(requested, phase_max)
+
             if requested > current:
                 potential = requested - current
                 potential_increases.append((charger_id, potential))
