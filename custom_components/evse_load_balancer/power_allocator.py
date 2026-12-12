@@ -125,7 +125,7 @@ class ChargerState:
             self._active_session = True
 
         elif is_charging and not self._active_session:
-            max_limits = self.charger.get_max_current_limit()
+            max_limits = self.get_max_current_limit()
             if max_limits:
                 self.requested_current = dict(max_limits)
                 # A new session lifts a detected override
