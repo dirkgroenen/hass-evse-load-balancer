@@ -1,5 +1,7 @@
 """Tests for PowerAllocator class."""
 
+from unittest.mock import MagicMock
+
 import pytest
 from custom_components.evse_load_balancer.power_allocator import ChargerState, PowerAllocator
 from custom_components.evse_load_balancer.const import Phase
@@ -126,6 +128,44 @@ def test_increase_capped_at_current_max_limit(power_allocator: PowerAllocator):
         available_currents=dict.fromkeys(Phase, 10)
     )
     assert result["charger1"] == dict.fromkeys(Phase, 25)
+
+
+@pytest.mark.parametrize("error", [ValueError, TypeError])
+def test_unreadable_max_does_not_block_cut_on_other_phase(
+    power_allocator: PowerAllocator, error: type[Exception]
+):
+    """
+    A max that can't be read skips the cap for that cycle.
+
+    Some chargers raise when their max entity is unavailable. The cut on an
+    overloaded phase must still be made in the same cycle.
+    """
+    charger = MockCharger(
+        initial_current=16, max_current=20, synced_phases=False, charger_id="charger1"
+    )
+    charger.set_can_charge(True)
+    power_allocator.add_charger_and_initialize(charger)
+
+    charger.get_max_current_limit = MagicMock(side_effect=error("unavailable"))
+    result = power_allocator.update_allocation(
+        available_currents={Phase.L1: 4, Phase.L2: -4, Phase.L3: 4}
+    )
+
+    assert result["charger1"] == {Phase.L1: 20, Phase.L2: 12, Phase.L3: 20}
+
+
+def test_initialize_with_unreadable_max_falls_back_to_current(
+    power_allocator: PowerAllocator,
+):
+    """A max that can't be read at initialization falls back to the current limit."""
+    charger = MockCharger(initial_current=10, max_current=16, charger_id="charger1")
+    charger.get_max_current_limit = MagicMock(side_effect=ValueError("unknown"))
+
+    power_allocator.add_charger_and_initialize(charger)
+
+    state = power_allocator._chargers["charger1"]
+    assert state.initialized is True
+    assert state.requested_current == dict.fromkeys(Phase, 10)
 
 
 def test_get_current_limit(power_allocator: PowerAllocator):
