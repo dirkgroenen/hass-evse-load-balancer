@@ -27,7 +27,7 @@ from .const import (
     OvercurrentMode,
 )
 from .meters.meter import Meter, Phase
-from .power_allocator import PowerAllocator
+from .power_allocator import ManualOverride, PowerAllocator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -58,6 +58,7 @@ class EVSELoadBalancerCoordinator:
         self.hass: HomeAssistant = hass
         self.config_entry: ConfigEntry = config_entry
         self._unsub: list[CALLBACK_TYPE] = []
+        self._update_loop_unsub: CALLBACK_TYPE | None = None
         self._sensors: list[SensorEntity] = []
 
         self._meter: Meter = meter
@@ -67,13 +68,6 @@ class EVSELoadBalancerCoordinator:
         """Set up the coordinator and its managed components."""
         await self._charger.async_setup()
 
-        self._unsub.append(
-            async_track_time_interval(
-                self.hass,
-                self._execute_update_cycle,
-                timedelta(seconds=EXECUTION_CYCLE_DELAY),
-            )
-        )
         self._unsub.append(
             self.config_entry.add_update_listener(self._handle_options_update)
         )
@@ -96,6 +90,25 @@ class EVSELoadBalancerCoordinator:
         self._power_allocator = PowerAllocator()
         self._power_allocator.add_charger(charger=self._charger)
 
+    @callback
+    def async_start(self) -> None:
+        """
+        Start the balancing loop.
+
+        Call this once the platforms are set up. The manual override switch
+        restores a lock when it is added, and a cycle before that would start
+        from the charger's max and could raise the charger above the lock.
+        """
+        if self._update_loop_unsub is not None:
+            return
+
+        self._update_loop_unsub = async_track_time_interval(
+            self.hass,
+            self._execute_update_cycle,
+            timedelta(seconds=EXECUTION_CYCLE_DELAY),
+        )
+        self._unsub.append(self._update_loop_unsub)
+
     async def async_unload(self) -> None:
         """Unload the coordinator and its managed components."""
         await self._charger.async_unload()
@@ -103,6 +116,7 @@ class EVSELoadBalancerCoordinator:
         for unsub_method in self._unsub:
             unsub_method()
         self._unsub.clear()
+        self._update_loop_unsub = None
 
     @cached_property
     def _device(self) -> dr.DeviceEntry:
@@ -196,6 +210,28 @@ class EVSELoadBalancerCoordinator:
     def get_last_check_timestamp(self) -> datetime | None:
         """Get the timestamp of the last check cycle."""
         return self._last_check_timestamp
+
+    @property
+    def manual_override_active(self) -> bool:
+        """Return whether a manual override is currently active."""
+        return self._power_allocator.is_manual_override_active(self._charger.id)
+
+    @property
+    def manual_override(self) -> ManualOverride | None:
+        """Return the active manual override for the managed charger, if any."""
+        return self._power_allocator.get_manual_override(self._charger.id)
+
+    def set_manual_override(
+        self,
+        *,
+        active: bool,
+        limit: dict[Phase, int] | None = None,
+        since: int | None = None,
+    ) -> None:
+        """Lock or release the manual override for the managed charger."""
+        self._power_allocator.set_manual_override(
+            self._charger.id, active=active, limit=limit, since=since
+        )
 
     @callback
     def _execute_update_cycle(self, now: datetime) -> None:

@@ -231,6 +231,31 @@ def coordinator_single_phase(
         return coordinator
 
 
+async def test_update_loop_starts_only_on_async_start(
+    mock_hass, mock_config_entry, mock_meter, mock_charger
+):
+    """The loop isn't started by async_setup, starts once and stops on unload."""
+    with patch(
+        "custom_components.evse_load_balancer.coordinator.async_track_time_interval"
+    ) as track_time_interval:
+        coordinator = EVSELoadBalancerCoordinator(
+            hass=mock_hass,
+            config_entry=mock_config_entry,
+            meter=mock_meter,
+            charger=mock_charger,
+        )
+
+        await coordinator.async_setup()
+        track_time_interval.assert_not_called()
+
+        coordinator.async_start()
+        coordinator.async_start()
+        track_time_interval.assert_called_once()
+
+        await coordinator.async_unload()
+        track_time_interval.return_value.assert_called_once_with()
+
+
 def test_sensor_updates(coordinator):
     """Test that sensors are updated properly."""
     # Execute an update cycle
@@ -265,6 +290,50 @@ def test_charger_allocation(coordinator):
         Phase.L2: 16,
         Phase.L3: 16,
     })
+
+
+def test_manual_override_active_delegates_to_allocator(coordinator):
+    """Test that the property reads override state from the power allocator."""
+    coordinator._power_allocator.is_manual_override_active.return_value = True
+
+    assert coordinator.manual_override_active is True
+    coordinator._power_allocator.is_manual_override_active.assert_called_once_with(
+        coordinator._charger.id
+    )
+
+
+def test_manual_override_delegates_to_allocator(coordinator):
+    """Test that the override details are read from the power allocator."""
+    override = MagicMock()
+    coordinator._power_allocator.get_manual_override.return_value = override
+
+    assert coordinator.manual_override is override
+    coordinator._power_allocator.get_manual_override.assert_called_once_with(
+        coordinator._charger.id
+    )
+
+
+def test_set_manual_override_delegates_to_allocator(coordinator):
+    """Test that setting the override is forwarded to the power allocator."""
+    coordinator.set_manual_override(active=True)
+    coordinator._power_allocator.set_manual_override.assert_called_once_with(
+        coordinator._charger.id, active=True, limit=None, since=None
+    )
+
+    coordinator.set_manual_override(
+        active=True, limit=dict.fromkeys(Phase, 10), since=1_700_000_000
+    )
+    coordinator._power_allocator.set_manual_override.assert_called_with(
+        coordinator._charger.id,
+        active=True,
+        limit=dict.fromkeys(Phase, 10),
+        since=1_700_000_000,
+    )
+
+    coordinator.set_manual_override(active=False)
+    coordinator._power_allocator.set_manual_override.assert_called_with(
+        coordinator._charger.id, active=False, limit=None, since=None
+    )
 
 
 def test_no_update_when_available_current_unknown(coordinator):

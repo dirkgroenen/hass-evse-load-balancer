@@ -17,6 +17,7 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [
     Platform.SENSOR,
+    Platform.SWITCH,
 ]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -55,10 +56,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
     await coordinator.async_setup()
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    # Only start balancing once the entities are added, so that a manual
+    # override lock restored by the switch is in place before the first cycle
+    coordinator.async_start()
 
     _LOGGER.debug("EVSE Load Balancer initialized for %s", entry.entry_id)
-
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     return True
 
