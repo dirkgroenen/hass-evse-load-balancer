@@ -795,6 +795,9 @@ async def test_async_setup_reclaims_own_pause_after_restart(amina_charger):
     amina_charger._state_cache[AminaPropertyMap.ChargeLimit] = AMINA_HW_MIN_CURRENT
     with patch.object(amina_charger, "async_setup_mqtt", new=AsyncMock()):
         await amina_charger.async_setup()
+    # Decided on the initial state, which is read once MQTT is connected
+    assert amina_charger._paused_by_us is False
+    amina_charger._on_state_initialized()
     assert amina_charger._paused_by_us is True
 
     with patch.object(amina_charger, "_async_mqtt_publish", new=AsyncMock()) as mock_publish:
@@ -810,8 +813,7 @@ async def test_async_setup_does_not_claim_external_off(amina_charger):
     """OFF with any other limit was switched off by someone else: leave it."""
     amina_charger._state_cache[AminaPropertyMap.State] = False
     amina_charger._state_cache[AminaPropertyMap.ChargeLimit] = 10
-    with patch.object(amina_charger, "async_setup_mqtt", new=AsyncMock()):
-        await amina_charger.async_setup()
+    amina_charger._on_state_initialized()
     assert amina_charger._paused_by_us is False
 
 
