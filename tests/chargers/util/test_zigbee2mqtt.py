@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.components.mqtt.models import ReceiveMessage
 from custom_components.evse_load_balancer.chargers.util.zigbee2mqtt import Zigbee2Mqtt
@@ -300,3 +300,103 @@ async def test_setup_mqtt_connection_and_message_handling(z2m):
 
         # Check that the state_cache was updated
         assert z2m._state_cache["power"] == 1234
+
+
+MQTT = "custom_components.evse_load_balancer.chargers.util.zigbee2mqtt.mqtt"
+
+
+def _patch_mqtt(connected: bool):
+    """Patch the MQTT subscribe and connection status functions."""
+    state = {"connected": connected, "status_callbacks": []}
+
+    async def fake_subscribe(hass, topic, callback, qos=0, encoding="utf-8"):
+        return MagicMock()
+
+    def fake_subscribe_status(hass, callback):
+        state["status_callbacks"].append(callback)
+        state["unsubscribe"] = MagicMock()
+        return state["unsubscribe"]
+
+    patches = (
+        patch(f"{MQTT}.async_subscribe", side_effect=fake_subscribe),
+        patch(f"{MQTT}.is_connected", side_effect=lambda hass: state["connected"]),
+        patch(f"{MQTT}.async_subscribe_connection_status", side_effect=fake_subscribe_status),
+    )
+    return state, patches
+
+
+@pytest.mark.asyncio
+async def test_setup_does_not_wait_for_mqtt_connection(hass, z2m):
+    """
+    At startup MQTT may connect after the integration is set up.
+
+    Setup must not block on it, and the initial state is only requested once
+    connected: requests sent before that are lost.
+    """
+    state, patches = _patch_mqtt(connected=False)
+    with patches[0], patches[1], patches[2], patch.object(
+        z2m, "initialize_state_cache", new=AsyncMock()
+    ) as mock_init, patch.object(z2m, "_on_state_initialized") as mock_hook:
+        await z2m.async_setup_mqtt()  # returns right away
+        await asyncio.sleep(0)
+        mock_init.assert_not_awaited()
+
+        # A disconnect notification is ignored
+        state["status_callbacks"][0](False)
+        await asyncio.sleep(0)
+        mock_init.assert_not_awaited()
+
+        state["connected"] = True
+        state["status_callbacks"][0](True)
+        await z2m._initialize_task
+
+        mock_init.assert_awaited_once()
+        mock_hook.assert_called_once()
+        state["unsubscribe"].assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_setup_requests_state_right_away_when_connected(hass, z2m):
+    state, patches = _patch_mqtt(connected=True)
+    with patches[0], patches[1], patches[2], patch.object(
+        z2m, "initialize_state_cache", new=AsyncMock()
+    ) as mock_init, patch.object(z2m, "_on_state_initialized") as mock_hook:
+        await z2m.async_setup_mqtt()
+        await z2m._initialize_task
+
+        mock_init.assert_awaited_once()
+        mock_hook.assert_called_once()
+        assert state["status_callbacks"] == []
+
+
+@pytest.mark.asyncio
+async def test_unload_cancels_pending_initialization(hass, z2m):
+    _, patches = _patch_mqtt(connected=False)
+    with patches[0], patches[1], patches[2], patch.object(
+        z2m, "initialize_state_cache", new=AsyncMock()
+    ) as mock_init:
+        await z2m.async_setup_mqtt()
+        task = z2m._initialize_task
+        await asyncio.sleep(0)
+
+        await z2m.async_unload_mqtt()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert task.cancelled()
+        mock_init.assert_not_awaited()
+        assert z2m._initialize_task is None
+
+
+@pytest.mark.asyncio
+async def test_initialize_state_cache_keeps_value_on_missing_response(z2m):
+    """A value from a state message is not cleared by a get that got no answer."""
+    z2m._state_cache["current"] = 7.0
+
+    async def no_response(property_name, timeout=7.0):
+        return None
+
+    with patch.object(z2m, "async_get_property", side_effect=no_response):
+        await z2m.initialize_state_cache()
+
+    assert z2m._state_cache["current"] == 7.0

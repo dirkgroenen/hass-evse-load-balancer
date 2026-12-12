@@ -51,6 +51,7 @@ class Zigbee2Mqtt:
 
         self._mqtt_listener: CALLBACK_TYPE | None = None
         self._pending_requests: dict[str, asyncio.Future[Any]] = {}
+        self._initialize_task: asyncio.Task[None] | None = None
 
         """
         Property containing state cache.
@@ -62,14 +63,59 @@ class Zigbee2Mqtt:
         self._gettable_properties = gettable_properties
 
     async def async_setup_mqtt(self) -> None:
-        """Subscribe to MQTT topics and request initial state. Called after __init__."""
+        """
+        Subscribe to the state topic and request the initial state.
+
+        The initial state is requested in the background once the MQTT client
+        is connected: at Home Assistant startup it may connect only after this
+        integration is set up, and requests sent before that are lost. Setup is
+        not blocked meanwhile; state messages update the cache as they arrive.
+        """
         _LOGGER.debug("Setting up MQTT subscription for '%s'.", self._topic_state)
         if self._mqtt_listener is not None:
             _LOGGER.warning("MQTT setup already performed.")
             return
 
         await self.setup_mqtt_connection()
+        self._initialize_task = self.hass.async_create_background_task(
+            self._async_initialize_when_connected(),
+            name=f"Zigbee2MQTT initial state of {self._z2m_name}",
+        )
+
+    async def _async_initialize_when_connected(self) -> None:
+        """Request the initial state once MQTT is connected."""
+        await self._async_wait_for_mqtt_connection()
         await self.initialize_state_cache()
+        self._on_state_initialized()
+
+    async def _async_wait_for_mqtt_connection(self) -> None:
+        """Wait until the MQTT client is connected."""
+        if mqtt.is_connected(self.hass):
+            return
+
+        _LOGGER.debug(
+            "Waiting for MQTT to connect before requesting the state of '%s'",
+            self._z2m_name,
+        )
+        connected: asyncio.Future[None] = self.hass.loop.create_future()
+
+        @ha_core_callback
+        def _on_connection_status(is_connected: bool) -> None:  # noqa: FBT001
+            if is_connected and not connected.done():
+                connected.set_result(None)
+
+        unsubscribe = mqtt.async_subscribe_connection_status(
+            self.hass, _on_connection_status
+        )
+        try:
+            # It may have connected before the subscription was in place
+            if not mqtt.is_connected(self.hass):
+                await connected
+        finally:
+            unsubscribe()
+
+    def _on_state_initialized(self) -> None:
+        """Run once the initial state was requested. Override to act on it."""
 
     async def setup_mqtt_connection(self) -> None:
         """Set up the MQTT connection and subscribe to the state topic."""
@@ -147,7 +193,11 @@ class Zigbee2Mqtt:
                 state_key,
             )
             try:
-                self._state_cache[state_key] = await self.async_get_property(state_key)
+                value = await self.async_get_property(state_key)
+                # A missing response must not clear a value that arrived in a
+                # state message meanwhile
+                if value is not None:
+                    self._state_cache[state_key] = value
                 _LOGGER.debug(
                     'Update initial state for "%s": %s',
                     state_key,
@@ -205,6 +255,10 @@ class Zigbee2Mqtt:
 
         self._mqtt_listener()
         self._mqtt_listener = None
+
+        if self._initialize_task is not None and not self._initialize_task.done():
+            self._initialize_task.cancel()
+        self._initialize_task = None
 
         for future in self._pending_requests.values():
             if not future.done():
