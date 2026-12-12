@@ -231,6 +231,31 @@ def coordinator_single_phase(
         return coordinator
 
 
+async def test_update_loop_starts_only_on_async_start(
+    mock_hass, mock_config_entry, mock_meter, mock_charger
+):
+    """The loop isn't started by async_setup, starts once and stops on unload."""
+    with patch(
+        "custom_components.evse_load_balancer.coordinator.async_track_time_interval"
+    ) as track_time_interval:
+        coordinator = EVSELoadBalancerCoordinator(
+            hass=mock_hass,
+            config_entry=mock_config_entry,
+            meter=mock_meter,
+            charger=mock_charger,
+        )
+
+        await coordinator.async_setup()
+        track_time_interval.assert_not_called()
+
+        coordinator.async_start()
+        coordinator.async_start()
+        track_time_interval.assert_called_once()
+
+        await coordinator.async_unload()
+        track_time_interval.return_value.assert_called_once_with()
+
+
 def test_sensor_updates(coordinator):
     """Test that sensors are updated properly."""
     # Execute an update cycle

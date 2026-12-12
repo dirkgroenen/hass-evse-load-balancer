@@ -73,8 +73,18 @@ class ChargerState:
         if current_limits:
             if self.manual_override_locked:
                 # A lock restored before initialization keeps its limit, or
-                # holds the charger at its current setting.
-                self.requested_current = dict(self.requested_current or current_limits)
+                # holds the charger at its current setting. A charger set above
+                # the lock while we weren't running counts as a change made
+                # while locked: the lock moves to the new setting, as in
+                # detect_manual_override(). A setting below the lock may be a
+                # cut of ours, so the lock is kept.
+                lock = self.requested_current
+                if lock is None or any(
+                    current_limits.get(phase, 0) > limit
+                    for phase, limit in lock.items()
+                ):
+                    lock = current_limits
+                self.requested_current = dict(lock)
             else:
                 # Start from the charger's max, the same as when a new session
                 # starts. Initialization happens on the first allocation after a

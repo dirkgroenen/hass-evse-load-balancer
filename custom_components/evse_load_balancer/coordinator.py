@@ -58,6 +58,7 @@ class EVSELoadBalancerCoordinator:
         self.hass: HomeAssistant = hass
         self.config_entry: ConfigEntry = config_entry
         self._unsub: list[CALLBACK_TYPE] = []
+        self._update_loop_unsub: CALLBACK_TYPE | None = None
         self._sensors: list[SensorEntity] = []
 
         self._meter: Meter = meter
@@ -67,13 +68,6 @@ class EVSELoadBalancerCoordinator:
         """Set up the coordinator and its managed components."""
         await self._charger.async_setup()
 
-        self._unsub.append(
-            async_track_time_interval(
-                self.hass,
-                self._execute_update_cycle,
-                timedelta(seconds=EXECUTION_CYCLE_DELAY),
-            )
-        )
         self._unsub.append(
             self.config_entry.add_update_listener(self._handle_options_update)
         )
@@ -96,6 +90,25 @@ class EVSELoadBalancerCoordinator:
         self._power_allocator = PowerAllocator()
         self._power_allocator.add_charger(charger=self._charger)
 
+    @callback
+    def async_start(self) -> None:
+        """
+        Start the balancing loop.
+
+        Call this once the platforms are set up. The manual override switch
+        restores a lock when it is added, and a cycle before that would start
+        from the charger's max and could raise the charger above the lock.
+        """
+        if self._update_loop_unsub is not None:
+            return
+
+        self._update_loop_unsub = async_track_time_interval(
+            self.hass,
+            self._execute_update_cycle,
+            timedelta(seconds=EXECUTION_CYCLE_DELAY),
+        )
+        self._unsub.append(self._update_loop_unsub)
+
     async def async_unload(self) -> None:
         """Unload the coordinator and its managed components."""
         await self._charger.async_unload()
@@ -103,6 +116,7 @@ class EVSELoadBalancerCoordinator:
         for unsub_method in self._unsub:
             unsub_method()
         self._unsub.clear()
+        self._update_loop_unsub = None
 
     @cached_property
     def _device(self) -> dr.DeviceEntry:

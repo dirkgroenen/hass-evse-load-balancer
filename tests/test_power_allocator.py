@@ -517,6 +517,34 @@ def test_restored_lock_before_initialize_keeps_its_limit(
     assert override.since == 1_700_000_000
 
 
+def test_restored_lock_moves_to_higher_charger_setting(
+    power_allocator: PowerAllocator,
+):
+    """
+    A restored lock moves to the charger's setting when that is higher.
+
+    The charger was set higher while we weren't running, which counts as a
+    change made while locked.
+    """
+    charger = MockCharger(initial_current=20, max_current=32, charger_id="charger1")
+    charger.set_can_charge(True)
+    power_allocator.add_charger(charger)
+
+    power_allocator.set_manual_override(
+        "charger1", active=True, limit=dict.fromkeys(Phase, 16), since=1_700_000_000
+    )
+    result = power_allocator.update_allocation(dict.fromkeys(Phase, 6))
+
+    state = power_allocator._chargers["charger1"]
+    assert state.requested_current == dict.fromkeys(Phase, 20)
+    # Held at its setting: neither raised towards the max nor lowered
+    assert "charger1" not in result
+    override = power_allocator.get_manual_override("charger1")
+    assert override.reason == ManualOverrideReason.LOCKED
+    assert override.limit == dict.fromkeys(Phase, 20)
+    assert override.since == 1_700_000_000
+
+
 def test_lock_before_initialize_without_limit_holds_current(
     power_allocator: PowerAllocator,
 ):
