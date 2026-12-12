@@ -90,6 +90,48 @@ def test_restart_mid_session_can_raise_above_initial_limit(power_allocator: Powe
     assert result["charger1"] == dict.fromkeys(Phase, 16)
 
 
+def test_increase_capped_at_current_max_limit(power_allocator: PowerAllocator):
+    """
+    Increases never exceed the charger's current max.
+
+    requested_current is set from the max at a session start. When the max only
+    becomes known, or is lowered, later in the session, the balancer must not
+    request more than the charger allows, and it follows a raised max again.
+    """
+    # The charger's max is unknown at first and falls back to 32A
+    charger = MockCharger(initial_current=10, max_current=32, charger_id="charger1")
+    charger.set_can_charge(True)
+    power_allocator.add_charger(charger)
+    power_allocator.update_allocation(available_currents=dict.fromkeys(Phase, 0))
+    state = power_allocator._chargers["charger1"]
+    assert state.requested_current == dict.fromkeys(Phase, 32)
+
+    # The charger now reports its configured maximum of 20A
+    charger.set_max_limits(dict.fromkeys(Phase, 20))
+    result = power_allocator.update_allocation(
+        available_currents=dict.fromkeys(Phase, 15)
+    )
+    assert result["charger1"] == dict.fromkeys(Phase, 20)
+
+    # At the max: no further increase, despite the headroom
+    charger.set_current_limits(dict.fromkeys(Phase, 20))
+    power_allocator.update_applied_current(
+        "charger1", dict.fromkeys(Phase, 20), int(time()) - 60
+    )
+    result = power_allocator.update_allocation(
+        available_currents=dict.fromkeys(Phase, 10)
+    )
+    assert "charger1" not in result
+    assert state.manual_override_detected is False
+
+    # A raised max is followed again, as requested_current is kept
+    charger.set_max_limits(dict.fromkeys(Phase, 25))
+    result = power_allocator.update_allocation(
+        available_currents=dict.fromkeys(Phase, 10)
+    )
+    assert result["charger1"] == dict.fromkeys(Phase, 25)
+
+
 def test_get_current_limit(power_allocator: PowerAllocator):
     """Test get_current_limit method."""
     # Create a real mock charger with initial current of 10A
