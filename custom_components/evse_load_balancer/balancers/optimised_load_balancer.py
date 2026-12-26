@@ -87,6 +87,11 @@ class PhaseMonitor:
                 if self._cumulative_trip_risk >= self._trip_risk_threshold:
                     self._cumulative_trip_risk = 0.0
                     self.phase_limit = avail
+                elif self.phase_limit < 0:
+                    # A cut was already triggered and the overcurrent persists.
+                    # Follow the current deficit, so the next charger update
+                    # doesn't apply the old one again.
+                    self.phase_limit = avail
             else:
                 # Conservative mode: reduce immediately by emitting the real
                 # negative deficit so the PowerAllocator distributes cuts.

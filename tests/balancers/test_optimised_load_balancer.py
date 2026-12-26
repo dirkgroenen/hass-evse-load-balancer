@@ -189,3 +189,25 @@ def test_conservative_vs_optimised_mode_behavior():
         assert limits_conservative_two[phase] == -3
         assert limits_conservative_two[phase] < limits_optimised_two[phase]
         assert limits_optimised_two[phase] == 20
+
+
+def test_optimised_mode_tracks_current_deficit_after_cut():
+    """A persisting overcurrent must report the current deficit, not the first one.
+
+    Regression test: after the trip risk threshold was reached, phase_limit kept
+    the deficit of that moment for as long as the availability stayed negative,
+    so the next charger update applied the old (larger) cut a second time.
+    """
+    lb = OptimisedLoadBalancer(max_limits=dict.fromkeys(Phase, 20))
+    lb.compute_availability(dict.fromkeys(Phase, 5), 0)
+
+    # 8A over the limit: tolerated until the trip risk threshold is reached.
+    tolerated = lb.compute_availability(dict.fromkeys(Phase, -8), 29)
+    cut = lb.compute_availability(dict.fromkeys(Phase, -8), 30)
+    # The charger was reduced, only 2A over the limit remains.
+    remaining = lb.compute_availability(dict.fromkeys(Phase, -2), 31)
+
+    for phase in Phase:
+        assert tolerated[phase] == 5
+        assert cut[phase] == -8
+        assert remaining[phase] == -2
