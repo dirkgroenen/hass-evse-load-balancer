@@ -519,20 +519,33 @@ class OcppCharger(HaDevice, Charger):
                 self._schedule(self._verify_resume(value))
             return True
 
-        if self._session_changed(session_id, tx_before):
-            # ocpp >= 0.15 refuses a queued limit whose session ended or
-            # changed before it was sent. Not a charger rejection: bind the
-            # value to whatever transaction comes next instead.
-            _LOGGER.debug(
-                "Session changed while %sA was queued on %s; rebinding",
-                value,
-                session_id,
-            )
-            self._schedule(self._bind_session_when_ready(value))
-            return self._get_status() != OcppStatusMap.Charging
+        return self._handle_refused_session_write(
+            value, session_id=session_id, tx_before=tx_before
+        )
 
-        self._register_session_failure()
-        return False
+    def _handle_refused_session_write(
+        self, value: int, *, session_id: str, tx_before: str | None
+    ) -> bool:
+        """
+        Handle a session limit that was not applied.
+
+        Returns the same as ``_apply_session``: False when the caller must
+        fall back to the station lever for this call.
+        """
+        if not self._session_changed(session_id, tx_before):
+            self._register_session_failure()
+            return False
+
+        # ocpp >= 0.15 refuses a queued limit whose session ended or changed
+        # before it was sent. Not a charger rejection: bind the value to
+        # whatever transaction comes next instead.
+        _LOGGER.debug(
+            "Session changed while %sA was queued on %s; rebinding",
+            value,
+            session_id,
+        )
+        self._schedule(self._bind_session_when_ready(value))
+        return self._get_status() != OcppStatusMap.Charging
 
     async def _apply_station(self, value: int, *, resuming: bool) -> None:
         """Apply ``value`` via the station-wide ``maximum_current`` lever."""
