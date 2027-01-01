@@ -244,6 +244,7 @@ def fast():
         patch(f"{MODULE}.OCPP_RESUME_GRACE", 0),
         patch(f"{MODULE}.OCPP_SESSION_BIND_TIMEOUT", 0.2),
         patch(f"{MODULE}.OCPP_NEW_TRANSACTION_TIMEOUT", 0.2),
+        patch(f"{MODULE}.OCPP_RESTART_RETRY_DELAY", 0),
         patch(f"{MODULE}.OCPP_STARTUP_SYNC_TIMEOUT", 0.2),
         patch(f"{MODULE}._POLL_INTERVAL", 0),
     ):
@@ -620,6 +621,32 @@ async def test_session_resume_restarts_immediately_once_learned(
     assert _number_calls(mock_hass) == [(SESSION, 10)]
 
 
+async def test_restart_retries_a_refused_remote_start(
+    session_charger, mock_hass, states, fast
+):
+    """A RemoteStart refused as stale is sent once more."""
+    session_charger._resume_needs_restart = True
+    session_charger._paused_by_us = True
+    states[STATUS_CONN] = OcppStatusMap.SuspendedEVSE
+    states[SESSION] = "0"
+    await session_charger.set_current_limit(_limit(10))
+    starts = []
+
+    async def _calls(**kwargs):
+        if kwargs["domain"] == "switch" and kwargs["service"] == "turn_on":
+            starts.append(1)
+            if len(starts) == 1:
+                raise HomeAssistantError("Remote start not sent: session changed")
+            states[TX] = "1002"
+            states[STATUS_CONN] = OcppStatusMap.Charging
+            states[SESSION] = "unknown"
+
+    mock_hass.services.async_call.side_effect = _calls
+    await run_scheduled(session_charger)
+    assert _switch_calls(mock_hass) == ["turn_off", "turn_on", "turn_on"]
+    assert _number_calls(mock_hass) == [(SESSION, 10)]
+
+
 async def test_restart_detected_without_transaction_id_change(
     session_charger, mock_hass, states, fast
 ):
@@ -697,6 +724,109 @@ async def test_charging_status_clears_pause_flag(session_charger):
     session_charger._on_status_change(_status_event(OcppStatusMap.Charging))
     assert session_charger._paused_by_us is False
     assert session_charger._task is None
+
+
+async def test_kick_survives_unanswered_remote_stop(
+    session_charger, mock_hass, states, fast
+):
+    """ocpp 0.14: an unanswered RemoteStop raises; turn_on and rebind still run."""
+    session_charger._paused_by_us = True
+    session_charger._resume_needs_restart = True
+    states[STATUS_CONN] = OcppStatusMap.SuspendedEVSE
+    states[SESSION] = "0"
+    await session_charger.set_current_limit(_limit(10))
+
+    async def _calls(**kwargs):
+        if kwargs["domain"] == "switch" and kwargs["service"] == "turn_off":
+            raise HomeAssistantError("Charger did not answer")
+        if kwargs["domain"] == "switch" and kwargs["service"] == "turn_on":
+            states[TX] = "1002"
+            states[STATUS_CONN] = OcppStatusMap.Charging
+            states[SESSION] = "unknown"
+
+    mock_hass.services.async_call.side_effect = _calls
+    await run_scheduled(session_charger)
+    assert _switch_calls(mock_hass) == ["turn_off", "turn_on"]
+    assert _number_calls(mock_hass) == [(SESSION, 10)]
+
+
+async def test_station_kick_error_does_not_raise(
+    station_charger, mock_hass, states, fast
+):
+    """Station lever: a failed kick is logged, not raised into the coordinator."""
+    station_charger._paused_by_us = True
+    states[STATUS_CONN] = OcppStatusMap.SuspendedEVSE
+
+    async def _calls(**kwargs):
+        if kwargs["domain"] == "switch":
+            raise HomeAssistantError("Charger did not answer")
+
+    mock_hass.services.async_call.side_effect = _calls
+    await station_charger.set_current_limit(_limit(10))
+    assert _switch_calls(mock_hass) == ["turn_off", "turn_on", "turn_on"]
+
+
+async def test_stale_session_write_is_not_a_charger_rejection(
+    session_charger, mock_hass, states, fast
+):
+    """ocpp 0.15 refuses a queued limit for an ended session: rebind, no strike."""
+
+    async def _calls(**kwargs):
+        if kwargs["service_data"]["entity_id"] == SESSION and states[TX] == "1001":
+            states[TX] = "1002"  # session changed while the write was queued
+            states[SESSION] = "unavailable"
+            states[STATUS_CONN] = OcppStatusMap.Finishing
+            raise HomeAssistantError("Session changed; request not sent")
+
+    mock_hass.services.async_call.side_effect = _calls
+    for value in (9, 10, 11):
+        states[TX] = "1001"
+        states[SESSION] = "unknown"
+        states[STATUS_CONN] = OcppStatusMap.Charging
+        await session_charger.set_current_limit(_limit(value))
+    assert session_charger._session_failures == 0
+    assert session_charger.control_lever is ControlLever.SESSION
+    assert session_charger._task_pending()  # waiting to bind to the new session
+    assert (STATION, 11) not in _number_calls(mock_hass)  # not charging: no fallback
+
+
+async def test_stale_write_while_charging_enforces_via_station(
+    session_charger, mock_hass, states, fast
+):
+    """Stale refusal with the car still drawing current: station meanwhile."""
+
+    async def _calls(**kwargs):
+        if kwargs["service_data"]["entity_id"] == SESSION:
+            states[TX] = "1002"  # restarted transaction already charging
+            raise HomeAssistantError("Session changed; request not sent")
+
+    mock_hass.services.async_call.side_effect = _calls
+    await session_charger.set_current_limit(_limit(8))
+    assert _number_calls(mock_hass) == [(SESSION, 8), (STATION, 8)]
+    assert session_charger._session_failures == 0
+
+
+async def test_bind_retries_after_stale_refusal(
+    session_charger, mock_hass, states, fast
+):
+    """A stale refusal during binding keeps waiting for the next session."""
+    states[SESSION] = "unavailable"
+    states[STATUS_CONN] = OcppStatusMap.Preparing
+    await session_charger.set_current_limit(_limit(10))
+    states[SESSION] = "unknown"
+    attempts = []
+
+    async def _calls(**kwargs):
+        if kwargs["service_data"]["entity_id"] == SESSION:
+            attempts.append(states[TX])
+            if len(attempts) == 1:
+                states[TX] = "1002"
+                raise HomeAssistantError("Session changed; request not sent")
+
+    mock_hass.services.async_call.side_effect = _calls
+    await run_scheduled(session_charger)
+    assert attempts == ["1001", "1002"]
+    assert session_charger._session_failures == 0
 
 
 async def test_learned_restart_not_used_for_station_lever(

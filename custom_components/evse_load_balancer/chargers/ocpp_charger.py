@@ -130,6 +130,8 @@ OCPP_RESUME_GRACE = 15
 OCPP_SESSION_MAX_FAILURES = 3
 # Transaction restart: how long to wait for the new transaction id.
 OCPP_NEW_TRANSACTION_TIMEOUT = 30
+# Pause before the single retry of a refused or unanswered RemoteStart.
+OCPP_RESTART_RETRY_DELAY = 5
 # After an HA (re)start: how long to look for a running transaction whose
 # session limit was set before the restart and is therefore invisible.
 OCPP_STARTUP_SYNC_TIMEOUT = 120
@@ -509,12 +511,25 @@ class OcppCharger(HaDevice, Charger):
             )
             return True
 
+        tx_before = self._transaction_id()
         if await self._set_number(session_id, value):
             self._session_failures = 0
             await self._restore_station_ceiling()
             if resuming:
                 self._schedule(self._verify_resume(value))
             return True
+
+        if self._session_changed(session_id, tx_before):
+            # ocpp >= 0.15 refuses a queued limit whose session ended or
+            # changed before it was sent. Not a charger rejection: bind the
+            # value to whatever transaction comes next instead.
+            _LOGGER.debug(
+                "Session changed while %sA was queued on %s; rebinding",
+                value,
+                session_id,
+            )
+            self._schedule(self._bind_session_when_ready(value))
+            return self._get_status() != OcppStatusMap.Charging
 
         self._register_session_failure()
         return False
@@ -577,6 +592,13 @@ class OcppCharger(HaDevice, Charger):
                 ceiling,
             )
 
+    def _session_changed(self, session_id: str, tx_before: str | None) -> bool:
+        """Return True if the session a write targeted is gone or replaced."""
+        if not self._entity_available(session_id):
+            return True
+        tx_now = self._transaction_id()
+        return tx_now not in _NO_TRANSACTION and tx_now != tx_before
+
     def _register_session_failure(self) -> None:
         self._session_failures += 1
         if self._session_failures >= OCPP_SESSION_MAX_FAILURES:
@@ -598,13 +620,17 @@ class OcppCharger(HaDevice, Charger):
             if session_id is None:
                 return
             if self._entity_available(session_id):
+                tx_before = self._transaction_id()
                 if await self._set_number(session_id, value):
                     self._session_failures = 0
                     _LOGGER.info("Bound session limit %sA on %s", value, session_id)
                     await self._restore_station_ceiling()
-                else:
+                    return
+                if not self._session_changed(session_id, tx_before):
                     self._register_session_failure()
-                return
+                    return
+                # Refused as stale (ocpp >= 0.15): keep waiting for the next
+                # transaction within the same deadline.
             await asyncio.sleep(_POLL_INTERVAL)
         _LOGGER.debug(
             "No transaction to bind a %sA session limit to within %ss",
@@ -698,13 +724,41 @@ class OcppCharger(HaDevice, Charger):
             "Kicking %s (off -> on) to resume charging from SuspendedEVSE",
             switch_entity_id,
         )
-        for service in ("turn_off", "turn_on"):
+        await self._call_switch(switch_entity_id, "turn_off")
+        if await self._call_switch(switch_entity_id, "turn_on"):
+            return
+        # ocpp >= 0.15.1 refuses a queued RemoteStart if the old transaction
+        # ends while it waits. That would leave the car stopped, so try once
+        # more.
+        await asyncio.sleep(OCPP_RESTART_RETRY_DELAY)
+        if self._get_status() != OcppStatusMap.Charging:
+            await self._call_switch(switch_entity_id, "turn_on")
+
+    async def _call_switch(self, entity_id: str, service: str) -> bool:
+        """
+        Call a switch service; return False if it raised.
+
+        ocpp >= 0.14 raises when the charger does not answer RemoteStop or
+        RemoteStart in time, although it may still act on it. The restart
+        carries on regardless: turn_on must follow turn_off, and the caller
+        still has to bind the limit to whatever transaction exists.
+        """
+        try:
             await self.hass.services.async_call(
                 domain="switch",
                 service=service,
-                service_data={"entity_id": switch_entity_id},
+                service_data={"entity_id": entity_id},
                 blocking=True,
             )
+        except (HomeAssistantError, TimeoutError) as err:
+            _LOGGER.warning(
+                "switch.%s on %s during the transaction restart failed: %s",
+                service,
+                entity_id,
+                err,
+            )
+            return False
+        return True
 
     async def _set_number(self, entity_id: str, value: int) -> bool:
         """Set an OCPP number entity; return False if the charger refused."""
